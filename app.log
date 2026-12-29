@@ -1,0 +1,9 @@
+nohup: ignoring input
+
+> verixo-dev@0.0.0 preview
+> vite preview --port 81 --host
+
+  ➜  Local:   http://localhost:81/
+  ➜  Network: http://159.65.50.180:81/
+  ➜  Network: http://10.16.0.5:81/
+  ➜  Network: http://10.106.0.2:81/
