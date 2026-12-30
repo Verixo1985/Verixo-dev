@@ -1,0 +1,874 @@
+#!/usr/bin/env bash
+# Verixo Dev AI, step 1: accounts, saved projects, files, versions, live preview.
+#   bash verixo-step1.sh         install (backs up first, undoes itself on failure)
+#   bash verixo-step1.sh key     set a new OpenAI key (hidden while you paste)
+#   bash verixo-step1.sh undo    go back to how things were before the install
+set -Eeuo pipefail
+REPO="$HOME/Verixo-dev"; BACK="$HOME/verixo-backend"; WEB="${VERIXO_WEB:-/var/www/verixo/dist}"; SAFE="$HOME/verixo-backups"
+say() { printf '\n>> %s\n' "$*"; }
+die() { printf '\nSTOPPED: %s\n' "$*" >&2; exit 1; }
+
+find_service() {
+  PID=$(ss -tlnpH 'sport = :3000' | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2 || true)
+  [ -n "$PID" ] || die "Nothing is running on port 3000. Send Claude a screenshot."
+  KIND=""; NAME=""
+  if command -v pm2 >/dev/null; then
+    NAME=$(pm2 jlist 2>/dev/null | node -e '
+      let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const p=JSON.parse(s.slice(s.indexOf("[{"))).find(p=>p.pid==process.argv[1]&&p.pm2_env.pm_exec_path==process.argv[2]);if(p)console.log(p.pm_id)})' "$PID" "$BACK/server.js" 2>/dev/null || true)
+    [ -z "$NAME" ] || KIND=pm2
+  fi
+  if [ -z "$KIND" ]; then
+    NAME=$(grep -oE '[^/]+\.service' "/proc/$PID/cgroup" | tail -1 || true)
+    if [ -n "$NAME" ] && [[ "$NAME" != pm2-* ]] && systemctl cat "$NAME" 2>/dev/null | grep -q 'verixo-backend'; then KIND=systemd; fi
+  fi
+  [ -n "$KIND" ] || die "I could not tell how the backend is started, so nothing was changed. Send Claude a screenshot of:  ps -fp $PID; pm2 ls"
+}
+restart() { if [ "$KIND" = pm2 ]; then pm2 restart "$NAME" >/dev/null; else systemctl restart "$NAME"; fi; }
+healthy() { for _ in $(seq 20); do sleep 1; curl -fsS -m 3 http://127.0.0.1:3000/api/health 2>/dev/null | grep -q step1 && return 0; done; return 1; }
+restore() {
+  cp -a "$1/server.js" "$BACK/server.js"
+  rm -rf "$REPO/src"; cp -a "$1/src" "$REPO/src"
+  rm -rf "$WEB"; cp -a "$1/dist" "$WEB"
+  restart
+}
+set_env() { # name value
+  touch "$BACK/.env"; chmod 600 "$BACK/.env"
+  local rest; rest=$(grep -vE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$BACK/.env" || true)
+  printf '%s\n%s=%s\n' "$rest" "$1" "$2" | sed '/^$/d' > "$BACK/.env.new"
+  chmod 600 "$BACK/.env.new"; mv "$BACK/.env.new" "$BACK/.env"
+}
+
+[ -f "$BACK/server.js" ] && [ -d "$REPO/src" ] && [ -d "$WEB" ] || die "The Verixo folders were not found where I expected."
+
+case "${1:-install}" in
+key)
+  find_service
+  read -rsp "Paste your NEW OpenAI key, then press Enter (it stays hidden): " KEY; echo
+  KEY=$(printf %s "$KEY" | tr -d '[:space:]')
+  [[ "$KEY" =~ ^sk-[A-Za-z0-9_-]{20,}$ ]] || die "That does not look like an OpenAI key. Nothing was changed."
+  set_env OPENAI_API_KEY "$KEY"; restart
+  healthy || die "The key was saved but the backend did not restart. Send Claude a screenshot."
+  say "New key saved."; exit 0 ;;
+undo)
+  LAST=$(cat "$SAFE/latest" 2>/dev/null) || die "There is no backup to go back to."
+  find_service; restore "$LAST"; say "Verixo is back to how it was. Accounts and projects are kept in ~/verixo-data."; exit 0 ;;
+install) ;;
+*) die "Unknown option: $1" ;;
+esac
+
+say "Checking the server"
+find_service
+echo "Node $(node -v), backend runs under $KIND"
+if ! node -e "require('node:sqlite')" 2>/dev/null && ! (cd "$BACK" && node -e "require('better-sqlite3')" 2>/dev/null); then
+  say "Adding database support"; (cd "$BACK" && npm install better-sqlite3 --no-audit --no-fund)
+  (cd "$BACK" && node -e "require('better-sqlite3')") || die "The database add-on did not install. Nothing was changed."
+fi
+
+say "Backing up"
+B="$SAFE/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$B"; chmod 700 "$SAFE"
+cp -a "$BACK/server.js" "$B/server.js"; cp -a "$REPO/src" "$B/src"; cp -a "$WEB" "$B/dist"
+CHANGED=0
+failed() { trap - ERR; [ "$CHANGED" = 1 ] && { say "Something failed. Putting everything back."; restore "$B"; }; die "The install did not finish. Your old version is still in place. Send Claude a screenshot."; }
+trap failed ERR
+CHANGED=1
+
+say "Building the new screens"
+mkdir -p "$REPO/server"
+cat > "$REPO/server/index.js" <<'VERIXO_FILE'
+'use strict';
+// Verixo Dev AI backend: accounts, projects, files, versions and AI builds.
+// Uses only Node's built-in modules (better-sqlite3 is a fallback for older Node).
+const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+
+// ---------- settings ----------
+function loadEnv(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return; }
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*?)\s*$/);
+    if (m) process.env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
+  }
+}
+if (process.cwd() !== __dirname) loadEnv(path.join(process.cwd(), '.env'));
+loadEnv(path.join(__dirname, '.env'));
+
+const num = (v, d) => (Number(v) > 0 ? Number(v) : d);
+const PORT = num(process.env.PORT, 3000);
+const DATA = process.env.VERIXO_DATA || path.join(os.homedir(), 'verixo-data');
+const MODEL = process.env.VERIXO_MODEL || 'gpt-4o-mini';
+const AI_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
+const USER_LIMIT = num(process.env.VERIXO_USER_DAILY, 10);
+const TOTAL_LIMIT = num(process.env.VERIXO_TOTAL_DAILY, 200);
+const SECURE = process.env.VERIXO_INSECURE_COOKIE !== '1';
+const SESSION_MS = 30 * 864e5;
+const MAX_FILES = 200, MAX_FILE = 400000, MAX_PROJECT = 3000000, CONTEXT = 120000, KEEP_VERSIONS = 30;
+
+// ---------- database ----------
+fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
+const dbFile = path.join(DATA, 'verixo.db');
+let db;
+try { const { DatabaseSync } = require('node:sqlite'); db = new DatabaseSync(dbFile); }
+catch { db = new (require('better-sqlite3'))(dbFile); }
+fs.chmodSync(dbFile, 0o600);
+db.exec(`
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, pass TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS files(project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, path TEXT NOT NULL, content TEXT NOT NULL, PRIMARY KEY(project_id, path));
+CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, label TEXT NOT NULL, files TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS usage(day TEXT NOT NULL, user_id INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(day, user_id));
+`);
+const get = (q, ...a) => db.prepare(q).get(...a);
+const all = (q, ...a) => db.prepare(q).all(...a);
+const run = (q, ...a) => db.prepare(q).run(...a);
+function tx(fn) {
+  db.exec('BEGIN IMMEDIATE');
+  try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
+}
+
+// ---------- helpers ----------
+class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+const sha = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+const same = (a, b) => crypto.timingSafeEqual(Buffer.from(sha(a)), Buffer.from(sha(b)));
+const scrypt = (pw, salt) => new Promise((ok, no) => crypto.scrypt(pw, salt, 64, (e, k) => (e ? no(e) : ok(k))));
+async function hashPass(pw) { const salt = crypto.randomBytes(16); return salt.toString('hex') + ':' + (await scrypt(pw, salt)).toString('hex'); }
+async function checkPass(pw, stored) {
+  const [salt, key] = stored.split(':');
+  return crypto.timingSafeEqual(await scrypt(pw, Buffer.from(salt, 'hex')), Buffer.from(key, 'hex'));
+}
+const DUMMY = hashPass('not-a-real-password');
+
+const attempts = new Map();
+setInterval(() => attempts.clear(), 15 * 60000).unref();
+function throttle(req) {
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim();
+  const n = (attempts.get(ip) || 0) + 1;
+  attempts.set(ip, n);
+  if (n > 20) throw new Fail(429, 'Too many attempts. Please wait 15 minutes.');
+}
+
+function readBody(req) {
+  return new Promise((ok, no) => {
+    const parts = []; let size = 0;
+    req.on('data', (c) => { size += c.length; if (size <= 2e6) parts.push(c); });
+    req.on('error', no);
+    req.on('end', () => {
+      if (size > 2e6) return no(new Fail(413, 'That request is too large.'));
+      if (!size) return ok({});
+      try {
+        const v = JSON.parse(Buffer.concat(parts).toString('utf8'));
+        if (!v || typeof v !== 'object') throw 0;
+        ok(v);
+      } catch { no(new Fail(400, 'Invalid request.')); }
+    });
+  });
+}
+const text = (v, max, what) => {
+  if (typeof v !== 'string' || !v.trim()) throw new Fail(400, `${what} is required.`);
+  if (v.trim().length > max) throw new Fail(400, `${what} is too long.`);
+  return v.trim();
+};
+function cleanPath(p) {
+  if (typeof p !== 'string') throw new Fail(400, 'Invalid file name.');
+  p = p.trim().replace(/^(\.?\/)+/, '');
+  if (!p || p.length > 200 || !/^[\w .@()\[\]\-/]+$/.test(p) || p.endsWith('/') ||
+      p.split('/').some((s) => !s.trim() || s === '.' || s === '..')) throw new Fail(400, 'Invalid file name: ' + p.slice(0, 60));
+  return p;
+}
+const cookieToken = (req) => (/(?:^|;\s*)vx=([a-f0-9]{64})/.exec(req.headers.cookie || '') || [])[1];
+const setCookie = (res, v, age) => res.setHeader('Set-Cookie', `vx=${v}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${SECURE ? '; Secure' : ''}`);
+function startSession(res, userId) {
+  run('DELETE FROM sessions WHERE expires < ?', Date.now());
+  const t = crypto.randomBytes(32).toString('hex');
+  run('INSERT INTO sessions VALUES(?,?,?)', sha(t), userId, Date.now() + SESSION_MS);
+  setCookie(res, t, SESSION_MS / 1000);
+}
+function currentUser(req) {
+  const t = cookieToken(req);
+  const u = t && get('SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ? AND s.expires > ?', sha(t), Date.now());
+  if (!u) throw new Fail(401, 'Please sign in.');
+  return u;
+}
+const today = () => new Date().toISOString().slice(0, 10);
+const usedBy = (id) => (get('SELECT n FROM usage WHERE day = ? AND user_id = ?', today(), id) || { n: 0 }).n;
+const profile = (u) => ({ name: u.name, email: u.email, used: usedBy(u.id), limit: USER_LIMIT });
+
+// ---------- projects ----------
+function ownProject(user, id) {
+  const p = get('SELECT * FROM projects WHERE id = ? AND user_id = ?', id, user.id);
+  if (!p) throw new Fail(404, 'Project not found.');
+  return p;
+}
+const filesOf = (id) => all('SELECT path, content FROM files WHERE project_id = ? ORDER BY path', id).map((f) => ({ path: f.path, content: f.content }));
+const view = (p) => ({
+  id: p.id, name: p.name, updated: p.updated, files: filesOf(p.id),
+  messages: all('SELECT id, role, content, created FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 100', p.id).reverse(),
+  versions: all('SELECT id, label, created FROM versions WHERE project_id = ? ORDER BY id DESC', p.id),
+});
+const touch = (id) => run('UPDATE projects SET updated = ? WHERE id = ?', Date.now(), id);
+const say = (id, role, content) => run('INSERT INTO messages(project_id, role, content, created) VALUES(?,?,?,?)', id, role, content, Date.now());
+function saveVersion(id, label) {
+  const files = filesOf(id);
+  if (!files.length) return;
+  run('INSERT INTO versions(project_id, label, files, created) VALUES(?,?,?,?)', id, label.slice(0, 120), JSON.stringify(files), Date.now());
+  run('DELETE FROM versions WHERE project_id = ? AND id NOT IN (SELECT id FROM versions WHERE project_id = ? ORDER BY id DESC LIMIT ?)', id, id, KEEP_VERSIONS);
+}
+function putFile(id, p, content) {
+  if (typeof content !== 'string') throw new Fail(400, 'Invalid file content.');
+  if (content.length > MAX_FILE) throw new Fail(413, `${p} is too large.`);
+  run('INSERT INTO files VALUES(?,?,?) ON CONFLICT(project_id, path) DO UPDATE SET content = excluded.content', id, p, content);
+}
+function checkSize(id) {
+  const t = get('SELECT COUNT(*) n, COALESCE(SUM(LENGTH(content)), 0) size FROM files WHERE project_id = ?', id);
+  if (t.n > MAX_FILES || t.size > MAX_PROJECT) throw new Fail(413, 'This project has reached its size limit.');
+}
+
+// ---------- AI ----------
+const SYSTEM = `You are Verixo Dev AI, an expert software builder working on one project made of many files.
+Reply with a single JSON object: {"message": string, "files": [{"path": string, "content": string}], "delete": [string]}
+Rules:
+- "files" holds only files you create or change, each with its COMPLETE new content. Never abbreviate or leave placeholders.
+- Leave unrelated files alone. Use "delete" only when asked to or when a file is replaced.
+- Unless asked for something else, build websites and browser apps in plain HTML, CSS and JavaScript with index.html as the entry point, relative links, and separate files for css and js.
+- Make the design responsive, accessible and professional. Do not invent customer reviews, statistics or certifications.
+- "message" is a short plain-language summary of what you did, what does not work yet, and the best next step.
+- If the request is too large for one reply, build the first complete, working part and list the remaining parts in "message".
+- If the request is only a question, answer in "message" and leave "files" empty.`;
+
+const building = new Set();
+function takeCredit(userId) {
+  tx(() => {
+    const total = get('SELECT COALESCE(SUM(n), 0) t FROM usage WHERE day = ?', today()).t;
+    if (usedBy(userId) >= USER_LIMIT || total >= TOTAL_LIMIT) throw new Fail(429, 'Daily build limit reached. Please try again tomorrow.');
+    run('INSERT INTO usage VALUES(?,?,1) ON CONFLICT(day, user_id) DO UPDATE SET n = n + 1', today(), userId);
+  });
+  const day = today();
+  return () => run('UPDATE usage SET n = MAX(0, n - 1) WHERE day = ? AND user_id = ?', day, userId);
+}
+async function askAI(project, prompt) {
+  let room = CONTEXT;
+  const shown = [], hidden = [];
+  for (const f of filesOf(project.id)) {
+    if (f.content.length <= room) { room -= f.content.length; shown.push(f); } else hidden.push(f.path);
+  }
+  const history = all('SELECT role, content FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 12', project.id).reverse()
+    .map((m) => ({ role: m.role, content: m.content.slice(0, 4000) }));
+  const state = `Project: ${project.name}\nCurrent files (JSON):\n${JSON.stringify(shown)}` +
+    (hidden.length ? `\nThese files exist but were too large to show. Do not overwrite them: ${hidden.join(', ')}` : '');
+  let r;
+  try {
+    r = await fetch(AI_URL + '/chat/completions', {
+      method: 'POST', signal: AbortSignal.timeout(280000),
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.OPENAI_API_KEY },
+      body: JSON.stringify({ model: MODEL, response_format: { type: 'json_object' },
+        messages: [{ role: 'system', content: SYSTEM }, ...history, { role: 'user', content: state + '\n\nRequest: ' + prompt }] }),
+    });
+  } catch (e) {
+    console.error('AI request failed:', e.message);
+    throw new Fail(504, 'The AI took too long or could not be reached. Please try again.');
+  }
+  if (!r.ok) {
+    const detail = await r.text().catch(() => '');
+    console.error('AI error', r.status, detail.slice(0, 300).replace(/sk-[\w-]+/g, 'sk-***'));
+    const e = new Fail(502, r.status === 401 ? 'The AI key was rejected. The site owner needs to update it.'
+      : r.status === 429 ? 'The AI account is out of credit or too busy. Please try again later.' : 'The AI could not complete this request.');
+    e.refund = true;
+    throw e;
+  }
+  const choice = ((await r.json()).choices || [])[0] || {};
+  if (choice.finish_reason === 'length') throw new Fail(422, 'That was too much for one build. Ask for one part at a time, for example "build the login page first".');
+  let out;
+  try { out = JSON.parse(choice.message.content); } catch { throw new Fail(502, 'The AI sent an unreadable answer. Please try again.'); }
+  const files = (Array.isArray(out.files) ? out.files : []).map((f) => ({ path: cleanPath(f && f.path), content: f.content }));
+  if (files.some((f) => hidden.includes(f.path))) throw new Fail(422, 'The AI tried to replace a file it could not fully read, so nothing was changed.');
+  return { files, remove: (Array.isArray(out.delete) ? out.delete : []).map(cleanPath), message: String(out.message || 'Done.').slice(0, 8000) };
+}
+
+// ---------- zip export ----------
+const CRC = Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
+const crc32 = (b) => { let c = 0xffffffff; for (const x of b) c = CRC[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+function zip(files) {
+  const body = [], dir = []; let at = 0, dirSize = 0;
+  for (const f of files) {
+    const name = Buffer.from(f.path), data = Buffer.from(f.content), head = Buffer.alloc(26);
+    head.writeUInt16LE(20, 0); head.writeUInt16LE(0x800, 2); head.writeUInt16LE(0x21, 8);
+    head.writeUInt32LE(crc32(data), 10); head.writeUInt32LE(data.length, 14); head.writeUInt32LE(data.length, 18); head.writeUInt16LE(name.length, 22);
+    const tail = Buffer.alloc(14); tail.writeUInt32LE(at, 10);
+    body.push(Buffer.from('PK\x03\x04', 'latin1'), head, name, data);
+    dir.push(Buffer.from('PK\x01\x02\x14\x00', 'latin1'), head, tail.subarray(0, 14), name);
+    at += 30 + name.length + data.length; dirSize += 46 + name.length;
+  }
+  const end = Buffer.alloc(22);
+  end.write('PK\x05\x06', 'latin1'); end.writeUInt16LE(files.length, 8); end.writeUInt16LE(files.length, 10);
+  end.writeUInt32LE(dirSize, 12); end.writeUInt32LE(at, 16);
+  return Buffer.concat([...body, ...dir, end]);
+}
+
+// ---------- routes ----------
+const routes = {
+  'GET health': () => ({ ok: true, version: 'step1', ai: !!process.env.OPENAI_API_KEY }),
+  'POST signup': async ({ req, res, body }) => {
+    throttle(req);
+    const code = process.env.VERIXO_INVITE_CODE;
+    if (!code || !same(String(body.code || '').trim(), code)) throw new Fail(403, 'That invite code is not valid.');
+    const name = text(body.name, 80, 'Name'), email = text(body.email, 200, 'Email').toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Fail(400, 'Please enter a valid email.');
+    const pw = String(body.password || '');
+    if (pw.length < 10 || pw.length > 200) throw new Fail(400, 'Use a password of at least 10 characters.');
+    const hash = await hashPass(pw);
+    if (get('SELECT 1 x FROM users WHERE email = ?', email)) throw new Fail(409, 'That email already has an account.');
+    const id = Number(run('INSERT INTO users(email, name, pass, created) VALUES(?,?,?,?)', email, name, hash, Date.now()).lastInsertRowid);
+    startSession(res, id);
+    return profile({ id, name, email });
+  },
+  'POST login': async ({ req, res, body }) => {
+    throttle(req);
+    const u = get('SELECT * FROM users WHERE email = ?', String(body.email || '').trim().toLowerCase());
+    const ok = await checkPass(String(body.password || '').slice(0, 200), u ? u.pass : await DUMMY);
+    if (!u || !ok) throw new Fail(401, 'Wrong email or password.');
+    startSession(res, u.id);
+    return profile(u);
+  },
+  'POST logout': ({ req, res }) => {
+    const t = cookieToken(req);
+    if (t) run('DELETE FROM sessions WHERE token = ?', sha(t));
+    setCookie(res, '', 0);
+    return { ok: true };
+  },
+  'GET me': ({ user }) => profile(user()),
+  'GET projects': ({ user }) => all(`SELECT p.id, p.name, p.updated, (SELECT COUNT(*) FROM files f WHERE f.project_id = p.id) files,
+    (SELECT COUNT(*) FROM messages m WHERE m.project_id = p.id AND m.role = 'assistant') builds FROM projects p WHERE user_id = ? ORDER BY updated DESC`, user().id),
+  'POST projects': ({ user, body }) => {
+    const u = user(), id = crypto.randomUUID(), now = Date.now();
+    if (get('SELECT COUNT(*) n FROM projects WHERE user_id = ?', u.id).n >= 100) throw new Fail(403, 'You have reached 100 projects.');
+    run('INSERT INTO projects VALUES(?,?,?,?,?)', id, u.id, text(body.name, 80, 'Project name'), now, now);
+    return view(ownProject(u, id));
+  },
+  'GET projects/:id': ({ project }) => view(project()),
+  'PATCH projects/:id': ({ project, body }) => {
+    const p = project();
+    run('UPDATE projects SET name = ?, updated = ? WHERE id = ?', text(body.name, 80, 'Project name'), Date.now(), p.id);
+    return view(project());
+  },
+  'DELETE projects/:id': ({ project }) => { const p = project(); idle(p); run('DELETE FROM projects WHERE id = ?', p.id); return { ok: true }; },
+  'PUT projects/:id/file': ({ project, body }) => {
+    const p = project(), name = cleanPath(body.path); idle(p);
+    tx(() => { saveVersion(p.id, 'Before editing ' + name); putFile(p.id, name, body.content); checkSize(p.id); touch(p.id); });
+    return view(project());
+  },
+  'DELETE projects/:id/file': ({ project, body }) => {
+    const p = project(), name = cleanPath(body.path); idle(p);
+    tx(() => { saveVersion(p.id, 'Before deleting ' + name); run('DELETE FROM files WHERE project_id = ? AND path = ?', p.id, name); touch(p.id); });
+    return view(project());
+  },
+  'POST projects/:id/restore': ({ project, body }) => {
+    const p = project(); idle(p);
+    const v = get('SELECT * FROM versions WHERE id = ? AND project_id = ?', Number(body.version) || 0, p.id);
+    if (!v) throw new Fail(404, 'Version not found.');
+    tx(() => {
+      saveVersion(p.id, 'Before restoring an earlier version');
+      run('DELETE FROM files WHERE project_id = ?', p.id);
+      for (const f of JSON.parse(v.files)) putFile(p.id, f.path, f.content);
+      touch(p.id);
+    });
+    return view(project());
+  },
+  'GET projects/:id/zip': ({ res, project }) => {
+    const p = project(), data = zip(filesOf(p.id));
+    res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': data.length,
+      'Content-Disposition': `attachment; filename="${p.name.replace(/[^\w-]+/g, '-').slice(0, 60) || 'project'}.zip"` });
+    res.end(data);
+  },
+  'POST projects/:id/build': async ({ user, project, body }) => {
+    const u = user(), p = project(), prompt = text(body.prompt, 8000, 'Your request');
+    if (!process.env.OPENAI_API_KEY) throw new Fail(503, 'The AI key is not set up yet.');
+    idle(p);
+    const refund = takeCredit(u.id);
+    building.add(p.id);
+    try {
+      const out = await askAI(p, prompt);
+      tx(() => {
+        if (out.files.length || out.remove.length) {
+          saveVersion(p.id, 'Before: ' + prompt);
+          for (const f of out.remove) run('DELETE FROM files WHERE project_id = ? AND path = ?', p.id, f);
+          for (const f of out.files) putFile(p.id, f.path, f.content);
+          checkSize(p.id);
+        }
+        say(p.id, 'user', prompt); say(p.id, 'assistant', out.message); touch(p.id);
+      });
+      return { project: view(project()), changed: out.files.map((f) => f.path), me: profile(u) };
+    } catch (e) { if (e.refund) refund(); throw e; } finally { building.delete(p.id); }
+  },
+};
+function idle(p) { if (building.has(p.id)) throw new Fail(409, 'Verixo is still building this project. Please wait.'); }
+
+const server = http.createServer(async (req, res) => {
+  const send = (status, data) => {
+    if (res.headersSent) return;
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    res.end(JSON.stringify(data));
+  };
+  try {
+    const parts = req.url.split('?')[0].split('/').filter(Boolean);
+    if (parts.shift() !== 'api') throw new Fail(404, 'Not found.');
+    const id = parts[0] === 'projects' ? parts[1] : undefined;
+    if (id) parts[1] = ':id';
+    const key = `${req.method} ${parts.join('/')}`;
+    if (!Object.hasOwn(routes, key)) throw new Fail(404, 'Not found.');
+    let body = {};
+    if (req.method !== 'GET') {
+      if (!/^application\/json/.test(req.headers['content-type'] || '')) throw new Fail(415, 'Invalid request.');
+      const site = req.headers['sec-fetch-site'];
+      if (site && site !== 'same-origin' && site !== 'none') throw new Fail(403, 'Request blocked.');
+      body = await readBody(req);
+    }
+    let u;
+    const user = () => (u = u || currentUser(req));
+    const out = await routes[key]({ req, res, body, user, project: () => ownProject(user(), id) });
+    if (out !== undefined) send(200, out);
+  } catch (e) {
+    if (!(e instanceof Fail)) console.error(e);
+    send(e.status || 500, { error: e instanceof Fail ? e.message : 'Something went wrong. Please try again.' });
+  }
+});
+server.requestTimeout = 60000;
+server.listen(PORT, '127.0.0.1', () => console.log(`Verixo backend running on port ${PORT}`));
+VERIXO_FILE
+cat > "$REPO/src/main.jsx" <<'VERIXO_FILE'
+import React from 'react'
+import ReactDOM from 'react-dom/client'
+import App from './App.jsx'
+import './verixo.css'
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />)
+VERIXO_FILE
+cat > "$REPO/src/App.jsx" <<'VERIXO_FILE'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { buildPage, entryPage, resolvePath } from './preview.js'
+
+async function api(method, path, body) {
+  let res
+  try {
+    res = await fetch('/api/' + path, {
+      method,
+      headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' },
+      body: method === 'GET' ? undefined : JSON.stringify(body || {}),
+    })
+  } catch { throw new Error('Cannot reach Verixo. Check your connection and try again.') }
+  const data = await res.json().catch(() => null)
+  if (!res.ok || !data) {
+    const err = new Error((data && data.error) || 'Verixo did not answer properly. Please try again.')
+    err.status = res.status
+    throw err
+  }
+  return data
+}
+const when = (t) => new Date(t).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+function Logo() {
+  return <span className="logo"><b>VERIXO</b> <i>DEV AI</i></span>
+}
+
+function Auth({ onDone }) {
+  const [join, setJoin] = useState(false)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const submit = async (e) => {
+    e.preventDefault()
+    setBusy(true); setError('')
+    try { onDone(await api('POST', join ? 'signup' : 'login', Object.fromEntries(new FormData(e.target)))) }
+    catch (err) { setError(err.message); setBusy(false) }
+  }
+  return (
+    <main className="auth">
+      <section className="pitch">
+        <Logo />
+        <h1>Describe it. Build it. Own it.</h1>
+        <p>Tell Verixo what you need. It writes the files, shows you the result, and keeps every version.</p>
+      </section>
+      <form className="panel" onSubmit={submit}>
+        <h2>{join ? 'Create your account' : 'Sign in'}</h2>
+        {join && <label>Name<input name="name" autoComplete="name" required maxLength={80} /></label>}
+        <label>Email<input name="email" type="email" autoComplete="email" required /></label>
+        <label>Password<input name="password" type="password" autoComplete={join ? 'new-password' : 'current-password'} minLength={join ? 10 : undefined} required /></label>
+        {join && <small>At least 10 characters.</small>}
+        {join && <label>Invite code<input name="code" autoComplete="off" autoCapitalize="none" required /></label>}
+        {error && <p className="error" role="alert">{error}</p>}
+        <button className="primary" disabled={busy}>{busy ? 'One moment…' : join ? 'Create account' : 'Sign in'}</button>
+        <button type="button" className="link" onClick={() => { setJoin(!join); setError('') }}>
+          {join ? 'I already have an account' : 'I have an invite code'}
+        </button>
+      </form>
+    </main>
+  )
+}
+
+function Projects({ me, onOpen, onFail }) {
+  const [list, setList] = useState(null)
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { api('GET', 'projects').then(setList).catch((e) => { setList([]); onFail(e) }) }, [])
+  const create = async (e) => {
+    e.preventDefault()
+    setBusy(true)
+    try { onOpen((await api('POST', 'projects', { name })).id) } catch (err) { onFail(err); setBusy(false) }
+  }
+  const remove = async (p) => {
+    if (!window.confirm(`Delete "${p.name}" and all its files? This cannot be undone.`)) return
+    try { await api('DELETE', 'projects/' + p.id); setList((l) => l.filter((x) => x.id !== p.id)) } catch (err) { onFail(err) }
+  }
+  return (
+    <main className="home">
+      <h1>Your projects</h1>
+      <p className="muted">{Math.max(0, me.limit - me.used)} of {me.limit} AI builds left today</p>
+      <form className="new" onSubmit={create}>
+        <input aria-label="New project name" placeholder="New project name" value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required />
+        <button className="primary" disabled={busy}>Create project</button>
+      </form>
+      {list === null && <p className="muted">Loading…</p>}
+      {list && !list.length && <p className="empty">No projects yet. Name your first one above.</p>}
+      <ul className="cards">
+        {(list || []).map((p) => (
+          <li key={p.id}>
+            <button className="card" onClick={() => onOpen(p.id)}>
+              <strong>{p.name}</strong>
+              <span>{plural(p.files, 'file')} · {plural(p.builds, 'request')}</span>
+              <span>Updated {when(p.updated)}</span>
+            </button>
+            <button className="link danger" onClick={() => remove(p)} aria-label={'Delete ' + p.name}>Delete</button>
+          </li>
+        ))}
+      </ul>
+    </main>
+  )
+}
+
+function Chat({ project, busy, onBuild }) {
+  const [text, setText] = useState('')
+  const end = useRef(null)
+  useEffect(() => { end.current?.scrollIntoView({ block: 'end' }) }, [project.messages.length, busy])
+  const send = async () => { if (text.trim() && !busy && (await onBuild(text.trim()))) setText('') }
+  return (
+    <div className="chat">
+      <div className="log" aria-live="polite">
+        {!project.messages.length && !busy && (
+          <div className="empty">
+            <p>What should Verixo build?</p>
+            <p className="muted">For a large project, start with one part, such as the home page, then add the next.</p>
+          </div>
+        )}
+        {project.messages.map((m) => <p key={m.id} className={'msg ' + m.role}>{m.content}</p>)}
+        {busy && <p className="msg assistant working">Building. This can take a minute or two…</p>}
+        <div ref={end} />
+      </div>
+      <form className="ask" onSubmit={(e) => { e.preventDefault(); send() }}>
+        <textarea aria-label="Describe what to build or change" placeholder="Describe what to build or change" rows={3} maxLength={8000} value={text} onChange={(e) => setText(e.target.value)} />
+        <button className="primary" disabled={busy || !text.trim()}>{busy ? 'Building…' : 'Build'}</button>
+      </form>
+    </div>
+  )
+}
+
+function Preview({ files }) {
+  const [page, setPage] = useState('')
+  const frame = useRef(null)
+  const current = files.some((f) => f.path === page) ? page : entryPage(files)
+  const html = useMemo(() => buildPage(files, current), [files, current])
+  const pages = files.filter((f) => /\.html?$/i.test(f.path))
+  useEffect(() => {
+    const open = (e) => {
+      if (e.source !== frame.current?.contentWindow || e.data?.verixo !== 'open') return
+      const to = resolvePath(current, String(e.data.href))
+      const hit = files.find((f) => f.path === to || f.path === (to ? to + '/' : '') + 'index.html')
+      if (hit) setPage(hit.path)
+    }
+    window.addEventListener('message', open)
+    return () => window.removeEventListener('message', open)
+  }, [files, current])
+  if (!html) return <p className="empty">The preview appears here once the project has an HTML page.</p>
+  return (
+    <div className="preview">
+      {pages.length > 1 && (
+        <select aria-label="Page to preview" value={current} onChange={(e) => setPage(e.target.value)}>
+          {pages.map((f) => <option key={f.path}>{f.path}</option>)}
+        </select>
+      )}
+      <iframe ref={frame} title="Live preview" srcDoc={html} sandbox="allow-scripts allow-forms allow-modals" />
+    </div>
+  )
+}
+
+function Files({ project, busy, act }) {
+  const [open, setOpen] = useState('')
+  const [draft, setDraft] = useState('')
+  const file = project.files.find((f) => f.path === open) || project.files[0]
+  useEffect(() => { setDraft(file ? file.content : '') }, [file?.path, file?.content])
+  const dirty = file && draft !== file.content
+  const leave = () => !dirty || window.confirm('Discard your unsaved changes?')
+  const add = async () => {
+    const path = leave() && window.prompt('New file name, for example about.html')
+    if (!path) return
+    if (project.files.some((f) => f.path === path.trim())) return setOpen(path.trim())
+    if (await act('PUT', 'file', { path, content: '' })) setOpen(path.trim())
+  }
+  return (
+    <div className="files">
+      <div className="bar">
+        <select aria-label="File" value={file ? file.path : ''} onChange={(e) => leave() && setOpen(e.target.value)}>
+          {!file && <option value="">No files yet</option>}
+          {project.files.map((f) => <option key={f.path}>{f.path}</option>)}
+        </select>
+        <button onClick={add} disabled={busy}>New</button>
+        {file && <button disabled={busy} onClick={() => window.confirm(`Delete ${file.path}? You can bring it back from History.`) && act('DELETE', 'file', { path: file.path })}>Delete</button>}
+        {file && <button className="primary" disabled={busy || !dirty} onClick={() => act('PUT', 'file', { path: file.path, content: draft })}>Save</button>}
+      </div>
+      {file ? <textarea className="code" aria-label={'Contents of ' + file.path} spellCheck={false} autoCapitalize="none" autoCorrect="off" value={draft} onChange={(e) => setDraft(e.target.value)} />
+        : <p className="empty">Files appear here after your first build.</p>}
+    </div>
+  )
+}
+
+function History({ project, busy, act }) {
+  if (!project.versions.length) return <p className="empty">Verixo saves a version before every change. They will be listed here.</p>
+  return (
+    <ul className="history">
+      {project.versions.map((v) => (
+        <li key={v.id}>
+          <div><strong>{v.label}</strong><span className="muted">{when(v.created)}</span></div>
+          <button disabled={busy} onClick={() => act('POST', 'restore', { version: v.id })}>Restore</button>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+function Workspace({ id, onBack, onMe, onFail }) {
+  const [project, setProject] = useState(null)
+  const [tab, setTab] = useState('chat')
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { api('GET', 'projects/' + id).then(setProject).catch((e) => { onFail(e); onBack() }) }, [id])
+  if (!project) return <main className="home"><p className="muted">Loading…</p></main>
+  const act = async (method, action, body) => {
+    setBusy(true)
+    try { setProject(await api(method, `projects/${id}/${action}`, body)); return true }
+    catch (e) { onFail(e); return false } finally { setBusy(false) }
+  }
+  const build = async (prompt) => {
+    setBusy(true)
+    try {
+      const out = await api('POST', `projects/${id}/build`, { prompt })
+      setProject(out.project); onMe(out.me)
+      if (out.changed.length && tab === 'chat') setTab(window.innerWidth < 900 ? 'chat' : 'preview')
+      return true
+    } catch (e) { onFail(e); return false } finally { setBusy(false) }
+  }
+  const tabs = [['chat', 'Build'], ['preview', 'Preview'], ['files', 'Files'], ['history', 'History']]
+  return (
+    <main className={'work show-' + tab}>
+      <div className="bar title">
+        <button onClick={onBack}>Projects</button>
+        <h1>{project.name}</h1>
+        {project.files.length > 0 && <a className="button" href={`/api/projects/${id}/zip`}>Download</a>}
+      </div>
+      <nav className="tabs">
+        {tabs.map(([key, label]) => <button key={key} className={'t-' + key} aria-current={tab === key} onClick={() => setTab(key)}>{label}</button>)}
+      </nav>
+      <section className="left"><Chat project={project} busy={busy} onBuild={build} /></section>
+      <section className="right">
+        <div hidden={tab !== 'preview' && tab !== 'chat'}><Preview files={project.files} /></div>
+        <div hidden={tab !== 'files'}><Files project={project} busy={busy} act={act} /></div>
+        <div hidden={tab !== 'history'}><History project={project} busy={busy} act={act} /></div>
+      </section>
+    </main>
+  )
+}
+
+export default function App() {
+  const [me, setMe] = useState(undefined)
+  const [open, setOpen] = useState(() => window.location.hash.slice(1))
+  const [error, setError] = useState('')
+  useEffect(() => { api('GET', 'me').then(setMe).catch((e) => { setMe(null); if (e.status !== 401) setError(e.message) }) }, [])
+  useEffect(() => {
+    const sync = () => setOpen(window.location.hash.slice(1))
+    window.addEventListener('hashchange', sync)
+    return () => window.removeEventListener('hashchange', sync)
+  }, [])
+  const go = (id) => { window.location.hash = id; setOpen(id) }
+  const fail = (e) => { if (e.status === 401) setMe(null); setError(e.message) }
+  const signOut = async () => { try { await api('POST', 'logout'); go(''); setMe(null) } catch (e) { fail(e) } }
+  return (
+    <>
+      {error && <div className="toast" role="alert"><span>{error}</span><button onClick={() => setError('')}>Close</button></div>}
+      {me === undefined && <p className="empty">Loading…</p>}
+      {me === null && <Auth onDone={(u) => { setError(''); setMe(u) }} />}
+      {me && (
+        <div className="app">
+          <header><Logo /><span className="who">{me.name}</span><button className="link" onClick={signOut}>Sign out</button></header>
+          {open ? <Workspace key={open} id={open} onBack={() => go('')} onMe={setMe} onFail={fail} /> : <Projects me={me} onOpen={go} onFail={fail} />}
+        </div>
+      )}
+    </>
+  )
+}
+VERIXO_FILE
+cat > "$REPO/src/preview.js" <<'VERIXO_FILE'
+// Turns a project's files into one page that can run inside the sandboxed preview.
+const LINKS = `<script>addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]');if(!a)return;var h=a.getAttribute('href');if(h[0]==='#'){e.preventDefault();var t=h.length>1&&document.getElementById(h.slice(1));t?t.scrollIntoView({behavior:'smooth'}):scrollTo(0,0);return}if(/^[a-z]+:|^\\/\\//i.test(h))return;e.preventDefault();parent.postMessage({verixo:'open',href:h},'*')})</script>`
+
+export function resolvePath(from, href) {
+  const clean = href.split(/[?#]/)[0]
+  const out = clean.startsWith('/') ? [] : from.split('/').slice(0, -1)
+  for (const part of clean.split('/')) {
+    if (part === '..') out.pop()
+    else if (part && part !== '.') out.push(part)
+  }
+  return out.join('/')
+}
+
+export function entryPage(files) {
+  const pages = files.filter((f) => /\.html?$/i.test(f.path)).map((f) => f.path)
+  return pages.find((p) => p === 'index.html') || pages.find((p) => p.endsWith('/index.html')) || pages[0] || ''
+}
+
+export function buildPage(files, page) {
+  const find = (p) => files.find((f) => f.path === p)
+  const main = find(page)
+  if (!main) return ''
+  const doc = new DOMParser().parseFromString(main.content, 'text/html')
+  for (const link of doc.querySelectorAll('link[rel~="stylesheet"][href]')) {
+    const file = find(resolvePath(page, link.getAttribute('href')))
+    if (!file) continue
+    const style = doc.createElement('style')
+    style.textContent = file.content.replace(/<\/style/gi, '<\\/style')
+    link.replaceWith(style)
+  }
+  for (const old of doc.querySelectorAll('script[src]')) {
+    const file = find(resolvePath(page, old.getAttribute('src')))
+    if (!file) continue
+    const script = doc.createElement('script')
+    // Inline scripts ignore "defer", so page scripts are moved to the end of the body.
+    if (old.type) script.type = old.type
+    script.textContent = file.content.replace(/<\/script/gi, '<\\/script')
+    const late = old.defer || old.type === 'module'
+    if (late) { old.remove(); doc.body.append(script) } else old.replaceWith(script)
+  }
+  for (const img of doc.querySelectorAll('img[src]')) {
+    const file = find(resolvePath(page, img.getAttribute('src')))
+    if (file && /\.svg$/i.test(file.path)) img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(file.content)
+  }
+  return '<!doctype html>' + doc.documentElement.outerHTML.replace(/<head[^>]*>/i, (h) => h + LINKS)
+}
+VERIXO_FILE
+cat > "$REPO/src/verixo.css" <<'VERIXO_FILE'
+:root { color-scheme: dark; --bg: #050b18; --panel: #0b1528; --raise: #13213b; --line: #24385c; --text: #eef3fc; --muted: #9fb0cc; --gold: #f5b921; --cyan: #41cdf0; --red: #ff8f8f; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body, #root { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+h1, h2, p, ul { margin: 0; }
+ul { padding: 0; list-style: none; }
+button, .button, input, select, textarea { font: inherit; color: inherit; border: 1px solid var(--line); border-radius: 8px; background: var(--raise); padding: 9px 14px; min-height: 44px; }
+button, .button { cursor: pointer; white-space: nowrap; text-decoration: none; }
+button:hover, .button:hover { border-color: var(--cyan); }
+button:disabled { opacity: .5; cursor: default; }
+input, select, textarea { background: var(--bg); width: 100%; min-width: 0; }
+:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.primary { background: var(--gold); border-color: var(--gold); color: #1c1400; font-weight: 700; }
+.link { background: none; border-color: transparent; color: var(--cyan); }
+.danger, .error { color: var(--red); }
+.muted, small { color: var(--muted); }
+.empty { padding: 32px 20px; text-align: center; color: var(--muted); }
+.empty p:first-child { color: var(--text); font-size: 20px; font-weight: 600; margin-bottom: 6px; }
+.logo { white-space: nowrap; letter-spacing: .06em; }
+.logo b { color: var(--gold); }
+.logo i { color: var(--cyan); font-style: normal; font-weight: 600; }
+.toast { position: fixed; z-index: 9; inset: 12px 12px auto; max-width: 560px; margin: auto; display: flex; gap: 12px; align-items: center; justify-content: space-between; background: #451a22; border: 1px solid #a14450; border-radius: 10px; padding: 10px 12px 10px 16px; }
+
+.auth { min-height: 100%; display: grid; gap: 32px; align-content: center; justify-content: center; grid-template-columns: minmax(0, 420px); padding: 32px 20px; }
+.pitch .logo { font-size: 20px; }
+.pitch h1 { font-size: clamp(30px, 6vw, 46px); line-height: 1.12; margin: 16px 0 12px; text-wrap: balance; }
+.pitch p { color: var(--muted); }
+.panel { display: grid; gap: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 24px; }
+.panel h2 { font-size: 22px; }
+.panel label { display: grid; gap: 5px; font-weight: 600; }
+.panel small { margin-top: -8px; }
+
+.app { height: 100dvh; display: flex; flex-direction: column; }
+header { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.who { margin-left: auto; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home { width: 100%; max-width: 1000px; margin: 0 auto; padding: 28px 16px; overflow: auto; }
+.home h1 { font-size: 28px; }
+.new { display: flex; gap: 10px; margin: 20px 0 24px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 14px; }
+.cards li { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+.card { width: 100%; display: grid; gap: 2px; text-align: left; background: none; border: 0; padding: 16px 16px 4px; white-space: normal; }
+.card strong { font-size: 18px; overflow-wrap: anywhere; }
+.card span { color: var(--muted); font-size: 14px; }
+
+.work { flex: 1; min-height: 0; display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr); }
+.bar { display: flex; gap: 8px; align-items: center; padding: 8px; }
+.title h1 { flex: 1; min-width: 0; font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tabs { display: flex; border-bottom: 1px solid var(--line); }
+.tabs button { flex: 1; padding: 8px 4px; border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; color: var(--muted); }
+.tabs [aria-current=true] { color: var(--text); border-color: var(--gold); font-weight: 600; }
+.left, .right, .right > div, .chat, .preview, .files { min-height: 0; min-width: 0; height: 100%; }
+.right { overflow: auto; }
+.show-chat .right, .work:not(.show-chat) .left { display: none; }
+.chat, .preview, .files { display: flex; flex-direction: column; }
+.log { flex: 1; min-height: 0; overflow: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+.msg { max-width: 88%; padding: 10px 14px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--raise); align-self: flex-start; }
+.msg.user { align-self: flex-end; background: #1c4a86; }
+.working { color: var(--gold); }
+.ask { display: flex; gap: 8px; align-items: flex-end; padding: 10px; border-top: 1px solid var(--line); background: var(--panel); }
+.ask textarea { resize: none; }
+.preview select { border-radius: 0; border-width: 0 0 1px; }
+.preview iframe { flex: 1; width: 100%; border: 0; background: #fff; }
+.code { flex: 1; border-radius: 0; border-width: 1px 0 0; resize: none; font: 14px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre; overflow: auto; }
+.history li { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.history div { min-width: 0; display: grid; }
+.history strong { font-weight: 600; overflow-wrap: anywhere; }
+
+@media (min-width: 900px) {
+  .auth { grid-template-columns: minmax(0, 460px) 400px; gap: 72px; align-items: center; }
+  .work { grid-template: auto auto minmax(0, 1fr) / minmax(320px, 400px) minmax(0, 1fr); }
+  .title { grid-column: 1 / -1; }
+  .title { border-bottom: 1px solid var(--line); }
+  .left { grid-area: 2 / 1 / 4 / 2; border-right: 1px solid var(--line); display: block !important; }
+  .right { grid-area: 3 / 2; display: block !important; }
+  .tabs { grid-area: 2 / 2; }
+  .tabs .t-chat { display: none; }
+  .tabs button { flex: none; padding: 8px 20px; }
+  .show-chat .tabs .t-preview { color: var(--text); border-color: var(--gold); }
+}
+VERIXO_FILE
+OUT=$(mktemp -d)
+cd "$REPO"
+[ -x node_modules/.bin/vite ] || npm install --no-audit --no-fund
+node_modules/.bin/vite build --outDir "$OUT/dist" --emptyOutDir
+[ -s "$OUT/dist/index.html" ]
+
+say "Starting the new backend"
+grep -q '^VERIXO_INVITE_CODE=.' "$BACK/.env" 2>/dev/null || set_env VERIXO_INVITE_CODE "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+cp "$REPO/server/index.js" "$BACK/server.js"
+node --check "$BACK/server.js"
+restart
+healthy
+
+say "Publishing the new screens"
+chmod -R a+rX "$OUT/dist"
+rm -rf "$WEB"; cp -a "$OUT/dist" "$WEB"; rm -rf "$OUT"
+trap - ERR
+echo "$B" > "$SAFE/latest"
+
+say "DONE. Verixo step 1 is live."
+echo "Your invite code (needed to create an account; share it only with people you trust):"
+echo "    $(grep '^VERIXO_INVITE_CODE=' "$BACK/.env" | cut -d= -f2)"
+curl -fsS http://127.0.0.1:3000/api/health | grep -q '"ai":true' || echo "The AI key is not set yet. Run:  bash $REPO/verixo-step1.sh key"
