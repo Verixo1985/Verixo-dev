@@ -2,6 +2,8 @@
 # Verixo Dev AI, step 1: accounts, saved projects, files, versions, live preview.
 #   bash verixo-step1.sh         install (backs up first, undoes itself on failure)
 #   bash verixo-step1.sh key     set a new OpenAI key (hidden while you paste)
+#   bash verixo-step1.sh email   connect email (Resend)
+#   bash verixo-step1.sh stripe  connect payments (Stripe); use a test key first
 #   bash verixo-step1.sh model NAME   choose the AI model, for example gpt-6-luna or gpt-6.2-sol
 #   bash verixo-step1.sh undo    go back to how things were before the install
 set -Eeuo pipefail
@@ -51,6 +53,51 @@ key)
   set_env OPENAI_API_KEY "$KEY"; restart
   healthy || die "The key was saved but the backend did not restart. Send Claude a screenshot."
   say "New key saved."; exit 0 ;;
+email)
+  find_service
+  read -rsp "Paste your Resend API key, then press Enter (it stays hidden): " KEY; echo
+  KEY=$(printf %s "$KEY" | tr -d '[:space:]')
+  [[ "$KEY" =~ ^re_[A-Za-z0-9_-]{15,}$ ]] || die "That does not look like a Resend key (it starts with re_). Nothing was changed."
+  set_env RESEND_API_KEY "$KEY"; restart
+  healthy '"email":true' || die "The key was saved but the backend did not restart. Send Claude a screenshot."
+  say "Email is connected. In Verixo, tap your name, then 'Send me a test email'."; exit 0 ;;
+stripe)
+  find_service
+  read -rsp "Paste your Stripe SECRET key, then press Enter (it stays hidden): " KEY; echo
+  KEY=$(printf %s "$KEY" | tr -d '[:space:]')
+  [[ "$KEY" =~ ^(sk|rk)_(test|live)_[A-Za-z0-9]{16,}$ ]] || die "That does not look like a Stripe secret key (it starts with sk_test_ or sk_live_). Nothing was changed."
+  if [[ "$KEY" == *_live_* ]]; then read -rp "This is a LIVE key, so customers will pay real money. Type LIVE to continue: " SURE; [ "$SURE" = LIVE ] || die "Nothing was changed."; fi
+  say "Setting up your £${VERIXO_PRO_PRICE:-19} a month plan in Stripe"
+  OUT=$(STRIPE_KEY="$KEY" SITE="https://$DOMAIN" AMOUNT="${VERIXO_PRO_PRICE:-19}" node --input-type=commonjs - <<'NODE'
+const base = process.env.STRIPE_BASE_URL || 'https://api.stripe.com', { STRIPE_KEY, SITE, AMOUNT } = process.env;
+async function call(method, path, params) {
+  const r = await fetch(base + '/v1/' + path, { method, headers: { Authorization: 'Bearer ' + STRIPE_KEY, 'Stripe-Version': '2024-06-20', 'Content-Type': 'application/x-www-form-urlencoded' }, body: params ? new URLSearchParams(params).toString() : undefined });
+  const d = await r.json();
+  if (!r.ok) throw new Error((d.error && d.error.message || 'Stripe error ' + r.status).replace(/(sk|rk)_\w+/g, 'key'));
+  return d;
+}
+(async () => {
+  const cents = Math.round(Number(AMOUNT) * 100), hook = SITE + '/api/stripe';
+  let price = (await call('GET', 'prices?active=true&limit=1&lookup_keys[]=verixo_pro_monthly')).data[0];
+  if (!price || price.unit_amount !== cents || price.currency !== 'gbp') {
+    price = await call('POST', 'prices', { currency: 'gbp', unit_amount: String(cents), 'recurring[interval]': 'month', lookup_key: 'verixo_pro_monthly', transfer_lookup_key: 'true', ...(price ? { product: price.product } : { 'product_data[name]': 'Verixo Pro' }) });
+  }
+  const portal = await call('POST', 'billing_portal/configurations', { 'business_profile[headline]': 'Manage your Verixo subscription', 'features[invoice_history][enabled]': 'true', 'features[payment_method_update][enabled]': 'true', 'features[subscription_cancel][enabled]': 'true', 'features[subscription_cancel][mode]': 'at_period_end' });
+  const old = (await call('GET', 'webhook_endpoints?limit=100')).data.filter((w) => w.url === hook);
+  const events = ['checkout.session.completed', 'customer.subscription.created', 'customer.subscription.updated', 'customer.subscription.deleted'];
+  const made = await call('POST', 'webhook_endpoints', { url: hook, api_version: '2024-06-20', ...Object.fromEntries(events.map((e, i) => [`enabled_events[${i}]`, e])) });
+  for (const w of old) await call('DELETE', 'webhook_endpoints/' + w.id);
+  console.log(price.id + ' ' + portal.id + ' ' + made.secret);
+})().catch((e) => { console.error('Stripe said: ' + e.message); process.exit(1); });
+NODE
+  ) || die "Stripe did not accept the setup, so Verixo was not changed."
+  read -r PRICE_ID PORTAL_ID HOOK_SECRET <<< "$OUT"
+  [ -n "$HOOK_SECRET" ] || die "Stripe did not return everything needed. Nothing was changed in Verixo."
+  set_env STRIPE_SECRET_KEY "$KEY"; set_env STRIPE_PRICE_ID "$PRICE_ID"; set_env STRIPE_PORTAL_ID "$PORTAL_ID"; set_env STRIPE_WEBHOOK_SECRET "$HOOK_SECRET"
+  restart
+  healthy '"payments":true' || die "The settings were saved but the backend did not restart. Send Claude a screenshot."
+  if [[ "$KEY" == *_test_* ]]; then say "Payments are connected in TEST mode. In Verixo, tap your name, then 'Try the test checkout'."; else say "Payments are LIVE."; fi
+  exit 0 ;;
 model)
   [[ "${2:-}" =~ ^[A-Za-z0-9._:-]{3,60}$ ]] || die "Give a model name, for example:  bash verixo-step1.sh model gpt-6.2-sol"
   find_service; set_env VERIXO_MODEL "$2"; restart
@@ -90,6 +137,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { AsyncLocalStorage } = require('async_hooks');
 
 // ---------- settings ----------
 function loadEnv(file) {
@@ -108,7 +156,10 @@ const PORT = num(process.env.PORT, 3000);
 const DATA = process.env.VERIXO_DATA || path.join(os.homedir(), 'verixo-data');
 const MODEL = process.env.VERIXO_MODEL || 'gpt-6-luna';
 const AI_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
-const USER_LIMIT = num(process.env.VERIXO_USER_DAILY, 10);
+// AI builds each account may use in a calendar month.
+const LIMITS = { free: num(process.env.VERIXO_FREE_MONTHLY, 5), pro: num(process.env.VERIXO_PRO_MONTHLY, 60), owner: num(process.env.VERIXO_OWNER_MONTHLY, 300) };
+const SITE_LIMITS = { free: 1, pro: 10, owner: 1000 };
+const PRICE = num(process.env.VERIXO_PRO_PRICE, 19);
 const TOTAL_LIMIT = num(process.env.VERIXO_TOTAL_DAILY, 200);
 const SECURE = process.env.VERIXO_INSECURE_COOKIE !== '1';
 const DOMAIN = (process.env.VERIXO_DOMAIN || 'verixo.dev').toLowerCase();
@@ -137,6 +188,17 @@ CREATE TABLE IF NOT EXISTS sites(project_id TEXT PRIMARY KEY REFERENCES projects
 CREATE TABLE IF NOT EXISTS enquiries(id INTEGER PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, fields TEXT NOT NULL, page TEXT NOT NULL, created INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS enquiries_project ON enquiries(project_id, created);
 `);
+db.exec(`
+CREATE TABLE IF NOT EXISTS resets(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS plans(project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, goal TEXT NOT NULL, summary TEXT NOT NULL, tasks TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS ai_calls(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, created INTEGER NOT NULL, model TEXT NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS mail_log(id INTEGER PRIMARY KEY, project_id TEXT, created INTEGER NOT NULL);
+`);
+const hasColumn = (table, name) => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === name);
+if (!hasColumn('users', 'stripe_customer')) db.exec('ALTER TABLE users ADD COLUMN stripe_customer TEXT');
+if (!hasColumn('users', 'sub_status')) db.exec("ALTER TABLE users ADD COLUMN sub_status TEXT NOT NULL DEFAULT ''");
+if (!hasColumn('users', 'sub_until')) db.exec('ALTER TABLE users ADD COLUMN sub_until INTEGER NOT NULL DEFAULT 0');
+if (!hasColumn('users', 'sub_ending')) db.exec('ALTER TABLE users ADD COLUMN sub_ending INTEGER NOT NULL DEFAULT 0');
 if (!db.prepare('PRAGMA table_info(projects)').all().some((c) => c.name === 'auto')) db.exec('ALTER TABLE projects ADD COLUMN auto INTEGER NOT NULL DEFAULT 0');
 const get = (q, ...a) => db.prepare(q).get(...a);
 const all = (q, ...a) => db.prepare(q).all(...a);
@@ -176,6 +238,7 @@ function readBody(req) {
     req.on('end', () => {
       if (size > 2e6) return no(new Fail(413, 'That request is too large.'));
       if (!size) return ok({});
+      req.raw = Buffer.concat(parts);
       try {
         const v = JSON.parse(Buffer.concat(parts).toString('utf8'));
         if (!v || typeof v !== 'object') throw 0;
@@ -211,8 +274,89 @@ function currentUser(req) {
   return u;
 }
 const today = () => new Date().toISOString().slice(0, 10);
-const usedBy = (id) => (get('SELECT n FROM usage WHERE day = ? AND user_id = ?', today(), id) || { n: 0 }).n;
-const profile = (u) => ({ name: u.name, email: u.email, used: usedBy(u.id), limit: USER_LIMIT });
+const month = () => today().slice(0, 7);
+const usedBy = (id) => get('SELECT COALESCE(SUM(n), 0) n FROM usage WHERE user_id = ? AND day LIKE ?', id, month() + '-%').n;
+const isOwner = (id) => get('SELECT MIN(id) id FROM users').id === id;
+const PAID = new Set(['active', 'trialing', 'past_due']);
+const planOf = (id) => (isOwner(id) ? 'owner' : PAID.has((get('SELECT sub_status FROM users WHERE id = ?', id) || {}).sub_status) ? 'pro' : 'free');
+function profile(u) {
+  const row = get('SELECT * FROM users WHERE id = ?', u.id), plan = planOf(u.id), b = billing();
+  const me = { name: row.name, email: row.email, plan, used: usedBy(u.id), limit: LIMITS[plan], email_ready: mailReady(),
+    billing: { ready: b.ready, test: b.test, price: PRICE, builds: LIMITS.pro, sites: SITE_LIMITS.pro, status: row.sub_status, until: row.sub_until, ending: !!row.sub_ending } };
+  if (plan === 'owner') me.costs = costs();
+  return me;
+}
+// List prices in US dollars per million tokens, used only for the owner's estimate.
+const RATES = { 'gpt-6.3-astra': [8, 40], 'gpt-6.2-sol': [2, 10], 'gpt-6.1-terra': [1, 5], 'gpt-6-luna': [0.1, 0.5] };
+function costs() {
+  const start = Date.parse(month() + '-01');
+  let usd = 0, unknown = false;
+  for (const r of all('SELECT model, SUM(input) i, SUM(output) o FROM ai_calls WHERE created >= ? GROUP BY model', start)) {
+    const rate = RATES[r.model];
+    if (rate) usd += (r.i * rate[0] + r.o * rate[1]) / 1e6; else unknown = true;
+  }
+  const since = (get('SELECT MIN(created) t FROM ai_calls') || {}).t || 0;
+  const builds = all('SELECT created FROM messages WHERE role = ? AND created >= ?', 'user', Math.max(start, since - 600000)).length;
+  return { usd: Math.round(usd * 100) / 100, builds, unknown, since };
+}
+
+// ---------- email ----------
+const mailReady = () => !!process.env.RESEND_API_KEY;
+async function sendMail(to, subject, body, replyTo) {
+  if (!mailReady()) throw new Fail(503, 'Email is not set up yet.');
+  const r = await fetch((process.env.RESEND_BASE_URL || 'https://api.resend.com') + '/emails', {
+    method: 'POST', signal: AbortSignal.timeout(20000),
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.RESEND_API_KEY },
+    body: JSON.stringify({ from: process.env.MAIL_FROM || `Verixo <alerts@${DOMAIN}>`, to: [to], subject: subject.replace(/[\r\n]+/g, ' ').slice(0, 200), text: body, ...(replyTo ? { reply_to: replyTo } : {}) }),
+  });
+  if (!r.ok) {
+    const why = await r.text().catch(() => '');
+    console.error('Email error', r.status, why.slice(0, 300));
+    throw new Fail(502, /domain is not verified|verify a domain/i.test(why) ? `The email service has not verified ${DOMAIN} yet.` : 'The email could not be sent.');
+  }
+}
+function alertOwner(projectId, slug, fields) {
+  if (!mailReady()) return;
+  const row = get('SELECT u.email, p.name FROM projects p JOIN users u ON u.id = p.user_id WHERE p.id = ?', projectId);
+  // At most 20 alerts a day for each site, so a flood of messages cannot use up the email allowance.
+  if (!row || get('SELECT COUNT(*) n FROM mail_log WHERE project_id = ? AND created > ?', projectId, Date.now() - 864e5).n >= 20) return;
+  run('INSERT INTO mail_log(project_id, created) VALUES(?,?)', projectId, Date.now());
+  const reply = (fields.find(([k, v]) => /e-?mail/i.test(k) && /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(v)) || [])[1];
+  sendMail(row.email, `New enquiry from ${slug}.${DOMAIN}`, `Someone filled in the form on ${siteUrl(slug)}\n\n${fields.map(([k, v]) => `${k.replace(/[_-]+/g, ' ')}: ${v}`).join('\n')}\n\n${reply ? 'Reply to this email to answer them.\n' : ''}See all enquiries: https://${DOMAIN}/#${projectId}\n\nThe details above were typed by a visitor. Be careful with links from people you do not know.`, reply)
+    .catch((e) => console.error('Alert failed:', e.message));
+}
+
+// ---------- payments ----------
+const billing = () => {
+  const key = process.env.STRIPE_SECRET_KEY || '';
+  return { ready: !!(key && process.env.STRIPE_PRICE_ID && process.env.STRIPE_WEBHOOK_SECRET), test: /_test_/.test(key) };
+};
+async function stripe(method, path_, params) {
+  const r = await fetch((process.env.STRIPE_BASE_URL || 'https://api.stripe.com') + '/v1/' + path_, {
+    method, signal: AbortSignal.timeout(20000),
+    headers: { Authorization: 'Bearer ' + process.env.STRIPE_SECRET_KEY, 'Stripe-Version': '2024-06-20', 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params ? new URLSearchParams(params).toString() : undefined,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) { console.error('Stripe error', r.status, data.error && data.error.message); const e = new Fail(502, 'The payment service could not complete this. Please try again.'); e.noCustomer = /No such customer/i.test((data.error && data.error.message) || ''); throw e; }
+  return data;
+}
+function verifyStripe(req) {
+  const parts = String(req.headers['stripe-signature'] || '').split(',').map((x) => x.split('='));
+  const t = (parts.find(([k]) => k === 't') || [])[1];
+  if (!t || Math.abs(Date.now() / 1000 - Number(t)) > 300) return false;
+  const want = crypto.createHmac('sha256', process.env.STRIPE_WEBHOOK_SECRET || crypto.randomBytes(32)).update(t + '.').update(req.raw || '').digest();
+  return parts.some(([k, v]) => { if (k !== 'v1' || !/^[a-f0-9]{64}$/.test(v || '')) return false; return crypto.timingSafeEqual(Buffer.from(v, 'hex'), want); });
+}
+// Always asks Stripe for the current state, so late or repeated notices cannot set an old one.
+async function syncCustomer(customer) {
+  const u = get('SELECT id FROM users WHERE stripe_customer = ?', customer);
+  if (!u) return;
+  const list = (await stripe('GET', `subscriptions?customer=${encodeURIComponent(customer)}&status=all&limit=20`)).data || [];
+  const sub = list.find((x) => PAID.has(x.status)) || list[0];
+  const until = sub ? sub.current_period_end || (((sub.items || {}).data || [])[0] || {}).current_period_end || 0 : 0;
+  run('UPDATE users SET sub_status = ?, sub_until = ?, sub_ending = ? WHERE id = ?', sub ? sub.status : '', until * 1000, sub && sub.cancel_at_period_end ? 1 : 0, u.id);
+}
 
 // ---------- projects ----------
 function ownProject(user, id) {
@@ -228,8 +372,12 @@ function siteOf(id, files) {
   return s ? { slug: s.slug, url: siteUrl(s.slug), published: s.published, changed: s.files !== JSON.stringify(files) } : null;
 }
 const unread = (id) => get('SELECT COUNT(*) n FROM enquiries WHERE project_id = ? AND seen = 0', id).n;
+function planFor(id) {
+  const r = get('SELECT * FROM plans WHERE project_id = ?', id);
+  return r ? { goal: r.goal, summary: r.summary, note: r.note, tasks: JSON.parse(r.tasks) } : null;
+}
 const view = (p, files = filesOf(p.id)) => ({
-  site: siteOf(p.id, files), domain: DOMAIN, unread: unread(p.id),
+  site: siteOf(p.id, files), plan: planFor(p.id), domain: DOMAIN, unread: unread(p.id),
   unfinished: files.filter((f) => /\.html?$/i.test(f.path) && PLACEHOLDER.test(f.content.replace(/<(style|script|svg)\b[\s\S]*?<\/\1>/gi, '').replace(/<[^>]+>/g, ' '))).map((f) => f.path),
   id: p.id, name: p.name, updated: p.updated, building: building.has(p.id), progress: progressOf(p.id), files,
   messages: all('SELECT id, role, content, created FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 100', p.id).reverse(),
@@ -273,16 +421,32 @@ Rules:
 - If the request is only a question, answer in "message" and leave "files" empty.`;
 
 const building = new Map();
-const progressOf = (id) => { const b = building.get(id); return b ? { stage: b.stage, seconds: Math.round((Date.now() - b.started) / 1000), files: [...b.files].map(([path, done]) => ({ path, done })) } : null; };
+const progressOf = (id) => { const b = building.get(id); return b ? { stage: b.stage, task: b.task, stopping: !!b.stop, seconds: Math.round((Date.now() - b.started) / 1000), files: [...b.files].map(([path, done]) => ({ path, done })) } : null; };
 function takeCredit(userId) {
+  const plan = planOf(userId);
   tx(() => {
     const total = get('SELECT COALESCE(SUM(n), 0) t FROM usage WHERE day = ?', today()).t;
-    if (usedBy(userId) >= USER_LIMIT || total >= TOTAL_LIMIT) throw new Fail(429, 'Daily build limit reached. Please try again tomorrow.');
+    if (usedBy(userId) >= LIMITS[plan]) throw new Fail(429, plan === 'free' ? `You have used your ${LIMITS.free} free builds this month.${billing().ready ? ' Upgrade on your account page to keep building.' : ''}` : 'You have used all your builds for this month.');
+    if (total >= TOTAL_LIMIT) throw new Fail(429, 'Verixo is at its limit for today. Please try again tomorrow.');
     run('INSERT INTO usage VALUES(?,?,1) ON CONFLICT(day, user_id) DO UPDATE SET n = n + 1', today(), userId);
   });
   const day = today();
   return () => run('UPDATE usage SET n = MAX(0, n - 1) WHERE day = ? AND user_id = ?', day, userId);
 }
+const PLAN_SCHEMA = { name: 'plan', strict: true, schema: { type: 'object', additionalProperties: false, required: ['title', 'summary', 'tasks'], properties: {
+  title: { type: 'string' }, summary: { type: 'string' },
+  tasks: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['title', 'detail'], properties: { title: { type: 'string' }, detail: { type: 'string' } } } },
+} } };
+const PLANNER = `You are the planner for Verixo Dev AI. Turn a goal into a short ordered list of build tasks for one project.
+Verixo builds websites and browser apps from HTML, CSS and JavaScript files, publishes them, and delivers contact form messages to the owner. A browser app can keep data on the visitor's own device. Verixo cannot yet build server code, shared databases, user accounts, card payments, native mobile apps or connections that need secret keys.
+Rules:
+- 2 to 10 tasks. Each is one build that produces something visible and working, in an order where later tasks rely on earlier ones.
+- The first task builds the shared design, navigation and home page. Later tasks add or extend pages and features. Finish with a task that checks consistency, wording and phone layout across the project.
+- "title" is under 8 words. "detail" is 2 to 5 plain sentences saying exactly what to build, with the content, behaviour and edge cases that matter.
+- If files already exist, plan only the work that remains.
+- "summary" is 1 to 3 plain sentences saying what the finished project will be. If the goal needs something Verixo cannot build yet, say clearly which parts are left out or simulated, and plan the useful parts it can build.
+- The top-level "title" is a short project name of 2 to 4 words.`;
+
 const SCHEMA = { name: 'build', strict: true, schema: { type: 'object', additionalProperties: false, required: ['message', 'files', 'delete', 'title', 'next'], properties: {
   title: { type: 'string' },
   next: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['path', 'brief'], properties: { path: { type: 'string' }, brief: { type: 'string' } } } },
@@ -291,8 +455,9 @@ const SCHEMA = { name: 'build', strict: true, schema: { type: 'object', addition
 } } };
 const EFFORT = process.env.VERIXO_EFFORT || 'low';
 let sendEffort = !/^gpt-4/.test(MODEL);
-async function openStream(messages) {
-  const payload = { model: MODEL, stream: true, response_format: { type: 'json_schema', json_schema: SCHEMA }, messages };
+const who = new AsyncLocalStorage();
+async function openStream(messages, schema) {
+  const payload = { model: MODEL, stream: true, stream_options: { include_usage: true }, response_format: { type: 'json_schema', json_schema: schema }, messages };
   if (!/^gpt-4/.test(MODEL)) payload.max_completion_tokens = 60000;
   if (sendEffort) payload.reasoning_effort = EFFORT;
   const r = await fetch(AI_URL + '/chat/completions', {
@@ -302,7 +467,7 @@ async function openStream(messages) {
   });
   if (r.ok) return r;
   const detail = await r.text().catch(() => '');
-  if (r.status === 400 && sendEffort && /reasoning/i.test(detail)) { sendEffort = false; return openStream(messages); }
+  if (r.status === 400 && sendEffort && /reasoning/i.test(detail)) { sendEffort = false; return openStream(messages, schema); }
   console.error('AI error', r.status, detail.slice(0, 300).replace(/sk-[\w*-]+/g, 'sk-***'));
   const e = new Fail(502, r.status === 401 ? 'The AI key was rejected. The site owner needs to update it.'
     : r.status === 429 ? 'The AI account is out of credit or too busy. Please try again later.'
@@ -310,10 +475,10 @@ async function openStream(messages) {
   e.refund = true;
   throw e;
 }
-async function callAI(messages, onFile = () => {}) {
+async function askJson(messages, schema, onFile = () => {}) {
   let raw = '', finish = '', from = 0;
   try {
-    const r = await openStream(messages), read = new TextDecoder();
+    const r = await openStream(messages, schema), read = new TextDecoder();
     let rest = '';
     const line = (l) => {
       if (!l.startsWith('data:')) return;
@@ -321,6 +486,7 @@ async function callAI(messages, onFile = () => {}) {
       if (!data || data === '[DONE]') return;
       const part = JSON.parse(data);
       if (part.error) throw new Error(part.error.message || 'stream error');
+      if (part.usage) run('INSERT INTO ai_calls(user_id, created, model, input, output) VALUES(?,?,?,?,?)', who.getStore() || 0, Date.now(), MODEL, Number(part.usage.prompt_tokens) || 0, Number(part.usage.completion_tokens) || 0);
       const c = (part.choices || [])[0];
       if (!c) return;
       if (c.finish_reason) finish = c.finish_reason;
@@ -343,12 +509,14 @@ async function callAI(messages, onFile = () => {}) {
     throw new Fail(504, 'The AI took too long or could not be reached. Please try again.');
   }
   if (finish === 'length') throw new Fail(422, 'That was too much for one build. Ask for one part at a time, for example "build the login page first".');
-  let out;
-  try { out = JSON.parse(raw); } catch { throw new Fail(502, 'The AI sent an unreadable answer. Please try again.'); }
+  try { return JSON.parse(raw); } catch { throw new Fail(502, 'The AI sent an unreadable answer. Please try again.'); }
+}
+async function callAI(messages, onFile) {
+  const out = await askJson(messages, SCHEMA, onFile);
   const list = (v) => (Array.isArray(v) ? v : []);
   const files = list(out.files).map((f) => ({ path: cleanPath(f && f.path), content: f.content }));
   if (files.some((f) => typeof f.content !== 'string')) throw new Fail(502, 'The AI sent an unreadable answer. Please try again.');
-  return { files, title: String(out.title || '').trim().slice(0, 60), remove: list(out.delete).map(cleanPath), message: String(out.message || 'Done.').slice(0, 8000), raw,
+  return { files, title: String(out.title || '').trim().slice(0, 60), remove: list(out.delete).map(cleanPath), message: String(out.message || 'Done.').slice(0, 8000),
     next: list(out.next).slice(0, 8).map((n) => ({ path: cleanPath(n && n.path), brief: String(n.brief || '').slice(0, 3000) })) };
 }
 // Finds pages without any design and links to files that do not exist.
@@ -391,7 +559,7 @@ async function runBuild(p, prompt, job) {
     if (files.some((f) => hidden.includes(f.path))) throw new Fail(422, 'The AI tried to replace a file it could not fully read.');
     if (!files.length && !remove.length) return;
     tx(() => {
-      if (!job.saved) saveVersion(p.id, 'Before: ' + prompt);
+      if (!job.saved) saveVersion(p.id, 'Before: ' + (job.label || prompt));
       for (const f of remove) run('DELETE FROM files WHERE project_id = ? AND path = ?', p.id, f);
       for (const f of files) putFile(p.id, f.path, f.content);
       checkSize(p.id); touch(p.id);
@@ -443,6 +611,47 @@ async function runBuild(p, prompt, job) {
   return message;
 }
 
+const newJob = (more) => ({ stage: 'start', started: Date.now(), files: new Map(), failed: new Set(), saved: false, ...more });
+const reason = (e) => (e instanceof Fail ? e.message : 'Something went wrong. Please try again.');
+// One build: records the request, does the work and records the answer. Returns whether it succeeded.
+async function buildOnce(p, prompt, job, refund) {
+  say(p.id, 'user', job.label || prompt); touch(p.id);
+  try {
+    const message = await runBuild(p, prompt, job);
+    say(p.id, 'assistant', message); touch(p.id);
+    return true;
+  } catch (e) {
+    if (!(e instanceof Fail)) console.error(e);
+    if (e.refund && !job.saved) refund();
+    say(p.id, 'assistant', (job.saved ? 'This build stopped part way. You can go back in History. ' : 'Nothing was changed. ') + reason(e));
+    return false;
+  }
+}
+const inBackground = (p, userId, work) => { who.run(userId, work).catch(console.error).finally(() => building.delete(p.id)); };
+const savePlan = (id, tasks, note = '') => run('UPDATE plans SET tasks = ?, note = ? WHERE project_id = ?', JSON.stringify(tasks), note, id);
+async function runPlan(p, userId, only, refund) {
+  let first = true;
+  for (;;) {
+    const plan = planFor(p.id), i = plan ? plan.tasks.findIndex((t) => !t.done) : -1;
+    if (i < 0) return;
+    if (!first) {
+      if (only || building.get(p.id).stop) return savePlan(p.id, plan.tasks, only ? '' : 'Paused. Continue whenever you are ready.');
+      try { refund = takeCredit(userId); } catch (e) { return savePlan(p.id, plan.tasks, 'Paused. ' + reason(e)); }
+    }
+    first = false;
+    const task = plan.tasks[i], stop = building.get(p.id).stop;
+    const job = newJob({ label: `Task ${i + 1} of ${plan.tasks.length}: ${task.title}`, task: i, stop });
+    building.set(p.id, job);
+    const prompt = `The overall goal: ${plan.goal}\n\nThe agreed plan:\n${plan.tasks.map((t, n) => `${n + 1}. ${t.title}${t.done ? ' (done)' : n === i ? ' (do this now)' : ''}`).join('\n')}\n\nDo only task ${i + 1} now, completely, and keep everything already built working.\n${task.title}\n${task.detail}`;
+    const ok = await buildOnce(p, prompt, job, refund);
+    const now = planFor(p.id);
+    if (!now) return;
+    if (ok) now.tasks[i].done = true;
+    savePlan(p.id, now.tasks, ok ? '' : 'Paused, because the last task did not finish. Try again or edit the task.');
+    if (!ok) return;
+  }
+}
+
 // ---------- zip export ----------
 const CRC = Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
 const crc32 = (b) => { let c = 0xffffffff; for (const x of b) c = CRC[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
@@ -465,7 +674,7 @@ function zip(files) {
 
 // ---------- routes ----------
 const routes = {
-  'GET health': () => ({ ok: true, version: '1.3', model: MODEL, ai: !!process.env.OPENAI_API_KEY }),
+  'GET health': () => ({ ok: true, version: '1.4', email: mailReady(), payments: billing().ready, model: MODEL, ai: !!process.env.OPENAI_API_KEY }),
   'POST signup': async ({ req, res, body }) => {
     throttle(req);
     const code = process.env.VERIXO_INVITE_CODE;
@@ -487,6 +696,68 @@ const routes = {
     if (!u || !ok) throw new Fail(401, 'Wrong email or password.');
     startSession(res, u.id);
     return profile(u);
+  },
+  'POST forgot': ({ req, body }) => {
+    throttle(req);
+    if (!mailReady()) throw new Fail(503, 'Password reset by email is not set up yet.');
+    const u = get('SELECT id, name, email FROM users WHERE email = ?', String(body.email || '').trim().toLowerCase());
+    if (u && get('SELECT COUNT(*) n FROM resets WHERE user_id = ? AND expires > ?', u.id, Date.now()).n < 3) {
+      const token = crypto.randomBytes(32).toString('hex');
+      run('DELETE FROM resets WHERE expires < ?', Date.now());
+      run('INSERT INTO resets VALUES(?,?,?)', sha(token), u.id, Date.now() + 36e5);
+      sendMail(u.email, 'Reset your Verixo password', `Hello ${u.name},\n\nOpen this link to choose a new password. It works once and expires in 1 hour.\n\nhttps://${DOMAIN}/#reset=${token}\n\nIf you did not ask for this, ignore this email. Your password has not changed.`).catch((e) => console.error('Reset email failed:', e.message));
+    }
+    return { ok: true };
+  },
+  'POST reset': async ({ req, res, body }) => {
+    throttle(req);
+    const pw = String(body.password || '');
+    if (pw.length < 10 || pw.length > 200) throw new Fail(400, 'Use a password of at least 10 characters.');
+    const hash = await hashPass(pw);
+    const row = tx(() => {
+      const r = get('SELECT user_id FROM resets WHERE token = ? AND expires > ?', sha(body.token), Date.now());
+      if (!r) throw new Fail(400, 'This link has expired or was already used. Ask for a new one.');
+      run('DELETE FROM resets WHERE user_id = ?', r.user_id);
+      run('DELETE FROM sessions WHERE user_id = ?', r.user_id);
+      run('UPDATE users SET pass = ? WHERE id = ?', hash, r.user_id);
+      return r;
+    });
+    startSession(res, row.user_id);
+    return profile({ id: row.user_id });
+  },
+  'POST test-email': async ({ req, user }) => {
+    const u = user(); throttle(req);
+    if (!isOwner(u.id)) throw new Fail(404, 'Not found.');
+    await sendMail(u.email, 'Verixo email is working', 'This is a test from Verixo. Enquiry alerts and password resets will arrive like this.');
+    return { ok: true };
+  },
+  'POST checkout': async ({ user }) => {
+    const u = user(), b = billing();
+    if (!b.ready) throw new Fail(503, 'Payments are not set up yet.');
+    let { stripe_customer: customer, sub_status: status } = get('SELECT stripe_customer, sub_status FROM users WHERE id = ?', u.id);
+    if (PAID.has(status)) throw new Fail(409, 'You already have a subscription.');
+    const makeCustomer = async () => {
+      customer = (await stripe('POST', 'customers', { email: u.email, name: u.name, 'metadata[verixo_user]': String(u.id) })).id;
+      run('UPDATE users SET stripe_customer = ? WHERE id = ?', customer, u.id);
+    };
+    if (!customer) await makeCustomer();
+    const open = () => stripe('POST', 'checkout/sessions', { mode: 'subscription', customer, client_reference_id: String(u.id), 'line_items[0][price]': process.env.STRIPE_PRICE_ID, 'line_items[0][quantity]': '1',
+      success_url: `https://${DOMAIN}/#account=paid`, cancel_url: `https://${DOMAIN}/#account` });
+    // A customer made in test mode does not exist in live mode, so make a new one and try once more.
+    const session = await open().catch(async (e) => { if (!e.noCustomer) throw e; await makeCustomer(); return open(); });
+    return { url: session.url };
+  },
+  'POST portal': async ({ user }) => {
+    const { stripe_customer: customer } = get('SELECT stripe_customer FROM users WHERE id = ?', user().id);
+    if (!customer || !billing().ready) throw new Fail(404, 'There is no subscription to manage.');
+    const s = await stripe('POST', 'billing_portal/sessions', { customer, return_url: `https://${DOMAIN}/#account`, ...(process.env.STRIPE_PORTAL_ID ? { configuration: process.env.STRIPE_PORTAL_ID } : {}) });
+    return { url: s.url };
+  },
+  'POST stripe': async ({ req, body }) => {
+    if (!verifyStripe(req)) throw new Fail(400, 'Invalid signature.');
+    const o = (body.data || {}).object || {};
+    if (/^(checkout\.session\.completed|customer\.subscription\.)/.test(body.type || '') && typeof o.customer === 'string') await syncCustomer(o.customer);
+    return { received: true };
   },
   'POST logout': ({ req, res }) => {
     const t = cookieToken(req);
@@ -547,6 +818,10 @@ const routes = {
     if (RESERVED.test(slug)) throw new Fail(400, 'That address is reserved. Please choose another.');
     const files = filesOf(p.id);
     if (!files.some((f) => /\.html?$/i.test(f.path))) throw new Fail(400, 'Build a page before you publish.');
+    const plan = planOf(p.user_id);
+    if (!get('SELECT 1 x FROM sites WHERE project_id = ?', p.id) && get('SELECT COUNT(*) n FROM sites s JOIN projects p ON p.id = s.project_id WHERE p.user_id = ?', p.user_id).n >= SITE_LIMITS[plan]) {
+      throw new Fail(403, plan === 'free' ? 'The free plan includes 1 live site. Unpublish it or upgrade on your account page.' : 'You have reached the number of live sites in your plan.');
+    }
     const taken = get('SELECT project_id FROM sites WHERE slug = ?', slug);
     if (taken && taken.project_id !== p.id) throw new Fail(409, 'That address is already taken. Please choose another.');
     run('INSERT INTO sites VALUES(?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET slug = excluded.slug, files = excluded.files, published = excluded.published', p.id, slug, JSON.stringify(files), Date.now());
@@ -568,24 +843,58 @@ const routes = {
     const u = user(), p = project(), prompt = text(body.prompt, 8000, 'Your request');
     if (!process.env.OPENAI_API_KEY) throw new Fail(503, 'The AI key is not set up yet.');
     idle(p);
-    const refund = takeCredit(u.id);
-    const job = { stage: 'start', started: Date.now(), files: new Map(), failed: new Set(), saved: false };
+    const refund = takeCredit(u.id), job = newJob();
     building.set(p.id, job);
-    say(p.id, 'user', prompt); touch(p.id);
     // The build carries on by itself, so a locked phone or lost signal does not stop it.
-    (async () => {
-      try {
-        const message = await runBuild(p, prompt, job);
-        say(p.id, 'assistant', message); touch(p.id);
-      } catch (e) {
-        if (!(e instanceof Fail)) console.error(e);
-        if (e.refund && !job.saved) refund();
-        const why = e instanceof Fail ? e.message : 'Something went wrong. Please try again.';
-        say(p.id, 'assistant', (job.saved ? 'This build stopped part way. You can go back in History. ' : 'Nothing was changed. ') + why);
-      } finally { building.delete(p.id); }
-    })().catch(console.error);
+    inBackground(p, u.id, () => buildOnce(p, prompt, job, refund));
     return { project: view(project()), me: profile(u) };
   },
+  'POST projects/:id/plan': ({ user, project, body }) => {
+    const u = user(), p = project(), goal = text(body.prompt, 8000, 'Your goal');
+    if (!process.env.OPENAI_API_KEY) throw new Fail(503, 'The AI key is not set up yet.');
+    idle(p);
+    const refund = takeCredit(u.id);
+    building.set(p.id, newJob({ stage: 'planning' }));
+    say(p.id, 'user', 'Plan: ' + goal); touch(p.id);
+    inBackground(p, u.id, async () => {
+      try {
+        const files = filesOf(p.id);
+        const out = await askJson([{ role: 'system', content: PLANNER }, { role: 'user', content: `Today is ${today()}.\nProject: ${p.name}\nExisting files: ${files.map((f) => `${f.path} (${f.content.length} characters)`).join(', ') || 'none'}\n\nGoal: ${goal}` }], PLAN_SCHEMA);
+        const tasks = (Array.isArray(out.tasks) ? out.tasks : []).slice(0, 12).map((t) => ({ title: String(t.title || '').trim().slice(0, 120), detail: String(t.detail || '').trim().slice(0, 3000), done: false })).filter((t) => t.title);
+        if (!tasks.length) throw new Fail(502, 'The AI did not return a plan. Please try again.');
+        run('INSERT INTO plans VALUES(?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET goal = excluded.goal, summary = excluded.summary, tasks = excluded.tasks, note = excluded.note, created = excluded.created', p.id, goal, String(out.summary || '').slice(0, 2000), JSON.stringify(tasks), '', Date.now());
+        const title = String(out.title || '').trim().slice(0, 60);
+        if (title) run('UPDATE projects SET name = ?, auto = 0 WHERE id = ? AND auto = 1', title, p.id);
+        say(p.id, 'assistant', `I made a plan with ${tasks.length} tasks. Check it below, change anything you like, then start building.`);
+      } catch (e) {
+        if (!(e instanceof Fail)) console.error(e);
+        if (e.refund) refund();
+        say(p.id, 'assistant', 'I could not make a plan. ' + reason(e));
+      }
+    });
+    return { project: view(project()), me: profile(u) };
+  },
+  'PUT projects/:id/plan': ({ project, body }) => {
+    const p = project(), plan = planFor(p.id); idle(p);
+    if (!plan) throw new Fail(404, 'There is no plan yet.');
+    if (!Array.isArray(body.tasks) || body.tasks.length > 20) throw new Fail(400, 'A plan can have up to 20 tasks.');
+    const done = plan.tasks.filter((t) => t.done);
+    const rest = body.tasks.map((t) => ({ title: text(t && t.title, 120, 'Each task title'), detail: String((t && t.detail) || '').trim().slice(0, 3000), done: false }));
+    savePlan(p.id, [...done, ...rest]);
+    return view(project());
+  },
+  'DELETE projects/:id/plan': ({ project }) => { const p = project(); idle(p); run('DELETE FROM plans WHERE project_id = ?', p.id); return view(project()); },
+  'POST projects/:id/plan-run': ({ user, project, body }) => {
+    const u = user(), p = project(), plan = planFor(p.id); idle(p);
+    if (!plan || !plan.tasks.some((t) => !t.done)) throw new Fail(400, 'There are no tasks left to build.');
+    if (!process.env.OPENAI_API_KEY) throw new Fail(503, 'The AI key is not set up yet.');
+    const refund = takeCredit(u.id);
+    building.set(p.id, newJob({ task: plan.tasks.findIndex((t) => !t.done) }));
+    savePlan(p.id, plan.tasks);
+    inBackground(p, u.id, () => runPlan(p, u.id, body.only === true, refund));
+    return { project: view(project()), me: profile(u) };
+  },
+  'POST projects/:id/plan-stop': ({ project }) => { const p = project(), job = building.get(p.id); if (job) job.stop = true; return view(project()); },
 };
 function idle(p) { if (building.has(p.id)) throw new Fail(409, 'Verixo is still building this project. Please wait.'); }
 
@@ -606,6 +915,9 @@ function findSite(slug) {
 }
 const FORM_SCRIPT = `<script>addEventListener('submit',function(e){var f=e.target;if(!f.matches||!f.matches('form[data-verixo-form]'))return;e.preventDefault();var b=f.querySelector('[type=submit],button:not([type])'),o=f.querySelector('[data-verixo-status]'),d={};if(!o){o=document.createElement('p');o.setAttribute('data-verixo-status','');o.setAttribute('role','status');f.append(o)}new FormData(f).forEach(function(v,k){if(typeof v==='string')d[k]=d[k]?d[k]+', '+v:v});if(b)b.disabled=true;o.textContent='Sending…';fetch('/_verixo/form',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fields:d,page:location.pathname})}).then(function(r){return r.json().then(function(j){if(!r.ok)throw Error(j.error);o.textContent='Thank you. Your message has been sent.';f.reset()})}).catch(function(x){o.textContent=x&&x.message&&!/fetch|JSON/i.test(x.message)?x.message:'Your message could not be sent. Please try again.'}).finally(function(){if(b)b.disabled=false})})</script>`;
 const formHits = new Map();
+// A plan that was running when the server restarted is shown as paused.
+run("UPDATE plans SET note = 'Paused. Continue whenever you are ready.' WHERE note = '' AND tasks LIKE '%\"done\":true%' AND tasks LIKE '%\"done\":false%'");
+run('DELETE FROM mail_log WHERE created < ?', Date.now() - 2 * 864e5);
 setInterval(() => formHits.clear(), 10 * 60000).unref();
 async function serveSite(req, res, slug) {
   const reply = (status, type, content, extra = {}) => {
@@ -631,6 +943,7 @@ async function serveSite(req, res, slug) {
       if (!fields.length) throw new Fail(400, 'Please fill in the form first.');
       if (get('SELECT COUNT(*) n FROM enquiries WHERE project_id = ? AND created > ?', site.id, Date.now() - 864e5).n >= 200) throw new Fail(429, 'This site cannot take more messages today.');
       run('INSERT INTO enquiries(project_id, fields, page, created) VALUES(?,?,?,?)', site.id, JSON.stringify(fields), String(body.page || '').slice(0, 200), Date.now());
+      alertOwner(site.id, slug, fields);
       return json(200, { ok: true });
     } catch (e) {
       if (!(e instanceof Fail)) console.error(e);
@@ -721,36 +1034,99 @@ function Logo() {
   return <span className="logo"><b>VERIXO</b> <i>DEV AI</i></span>
 }
 
-function Auth({ onDone }) {
-  const [join, setJoin] = useState(false)
+function Auth({ onDone, token }) {
+  const [mode, setMode] = useState(token ? 'reset' : 'login')
   const [error, setError] = useState('')
+  const [sent, setSent] = useState(false)
   const [busy, setBusy] = useState(false)
+  const go = (m) => { setMode(m); setError(''); setSent(false) }
   const submit = async (e) => {
     e.preventDefault()
     setBusy(true); setError('')
-    try { onDone(await api('POST', join ? 'signup' : 'login', Object.fromEntries(new FormData(e.target)))) }
-    catch (err) { setError(err.message); setBusy(false) }
+    const data = Object.fromEntries(new FormData(e.target))
+    try {
+      if (mode === 'forgot') { await api('POST', 'forgot', data); setSent(true); setBusy(false) }
+      else onDone(await api('POST', mode, mode === 'reset' ? { ...data, token } : data))
+    } catch (err) { setError(err.message); setBusy(false) }
   }
+  const text = { login: ['Sign in', 'Sign in'], signup: ['Create your account', 'Create account'], forgot: ['Reset your password', 'Email me a link'], reset: ['Choose a new password', 'Save and sign in'] }[mode]
   return (
     <main className="auth">
       <section className="pitch">
         <Logo />
         <h1>Describe it. Build it. Own it.</h1>
-        <p>Tell Verixo what you need. It writes the files, shows you the result, and keeps every version.</p>
+        <p>Tell Verixo what you need. It plans the work, writes the files, shows you the result and puts it online.</p>
       </section>
-      <form className="panel" onSubmit={submit}>
-        <h2>{join ? 'Create your account' : 'Sign in'}</h2>
-        {join && <label>Name<input name="name" autoComplete="name" required maxLength={80} /></label>}
-        <label>Email<input name="email" type="email" autoComplete="email" required /></label>
-        <label>Password<input name="password" type="password" autoComplete={join ? 'new-password' : 'current-password'} minLength={join ? 10 : undefined} required /></label>
-        {join && <small>At least 10 characters.</small>}
-        {join && <label>Invite code<input name="code" autoComplete="off" autoCapitalize="none" required /></label>}
+      <form className="panel" onSubmit={submit} key={mode}>
+        <h2>{text[0]}</h2>
+        {mode === 'signup' && <label>Name<input name="name" autoComplete="name" required maxLength={80} /></label>}
+        {mode !== 'reset' && <label>Email<input name="email" type="email" autoComplete="email" required /></label>}
+        {mode !== 'forgot' && <label>{mode === 'reset' ? 'New password' : 'Password'}<input name="password" type="password" autoComplete={mode === 'login' ? 'current-password' : 'new-password'} minLength={mode === 'login' ? undefined : 10} required /></label>}
+        {(mode === 'signup' || mode === 'reset') && <small>At least 10 characters.</small>}
+        {mode === 'signup' && <label>Invite code<input name="code" autoComplete="off" autoCapitalize="none" required /></label>}
         {error && <p className="error" role="alert">{error}</p>}
-        <button className="primary" disabled={busy}>{busy ? 'One moment…' : join ? 'Create account' : 'Sign in'}</button>
-        <button type="button" className="link" onClick={() => { setJoin(!join); setError('') }}>
-          {join ? 'I already have an account' : 'I have an invite code'}
-        </button>
+        {sent && <p role="status">If that email has an account, a link is on its way. It expires in 1 hour. Check your spam folder too.</p>}
+        <button className="primary" disabled={busy || sent}>{busy ? 'One moment…' : text[1]}</button>
+        {mode === 'login' && <button type="button" className="link" onClick={() => go('forgot')}>Forgot your password?</button>}
+        <button type="button" className="link" onClick={() => go(mode === 'login' ? 'signup' : 'login')}>{mode === 'login' ? 'I have an invite code' : mode === 'signup' ? 'I already have an account' : 'Back to sign in'}</button>
       </form>
+    </main>
+  )
+}
+
+function Account({ me, onMe, onFail, onBack }) {
+  const [busy, setBusy] = useState(false)
+  const [mail, setMail] = useState('')
+  const [paid, setPaid] = useState(() => window.location.hash === '#account=paid')
+  const b = me.billing, owner = me.plan === 'owner'
+  const active = ['active', 'trialing', 'past_due'].includes(b.status)
+  useEffect(() => {
+    if (!paid) return
+    if (active) return
+    let tries = 0
+    const timer = setInterval(async () => {
+      if (++tries > 15) return clearInterval(timer)
+      try { onMe(await api('GET', 'me')) } catch { /* try again */ }
+    }, 2000)
+    return () => clearInterval(timer)
+  }, [paid, active])
+  const leave = async (path) => { setBusy(true); try { window.location.href = (await api('POST', path)).url } catch (e) { onFail(e); setBusy(false) } }
+  const test = async () => { setBusy(true); setMail(''); try { await api('POST', 'test-email'); setMail(`Sent to ${me.email}. Check your inbox and spam folder.`) } catch (e) { onFail(e) } setBusy(false) }
+  const day = new Date(b.until).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' })
+  return (
+    <main className="home account">
+      <div className="top"><h1>Your account</h1><button onClick={onBack}>Projects</button></div>
+      {paid && <p className="notice" role="status">{active ? 'Payment received. Thank you.' : 'Confirming your payment. This usually takes a few seconds…'} <button className="link" onClick={() => setPaid(false)}>Close</button></p>}
+      <section className="panel">
+        <h2>{{ owner: 'Owner', pro: 'Verixo Pro', free: 'Free plan' }[me.plan]}</h2>
+        <p className="muted">{me.email}</p>
+        <p>{me.used} of {me.limit} AI builds used this month</p>
+        <progress value={Math.min(me.used, me.limit)} max={me.limit} aria-label="Builds used this month" />
+        {active && <p className="muted">{b.status === 'past_due' ? 'Your last payment failed. Please update your card.' : b.ending ? `Your subscription ends on ${day}.` : `Renews on ${day}.`}</p>}
+        {active && <button onClick={() => leave('portal')} disabled={busy}>Manage or cancel subscription</button>}
+      </section>
+      {b.ready && !active && (!owner || b.test) && (
+        <section className="panel">
+          <h2>Verixo Pro</h2>
+          <p className="price">£{b.price} <span className="muted">a month</span></p>
+          <ul className="ticks"><li>{b.builds} AI builds a month</li><li>{b.sites} live sites</li><li>Cancel at any time</li></ul>
+          <button className="primary" onClick={() => leave('checkout')} disabled={busy}>{owner ? 'Try the test checkout' : 'Upgrade to Pro'}</button>
+          <small>{b.test ? 'Payments are in test mode. No real money is taken.' : `£${b.price} is charged today and then every month until you cancel. Payment is handled by Stripe.`}</small>
+        </section>
+      )}
+      {owner && (
+        <section className="panel">
+          <h2>Running Verixo</h2>
+          <dl>
+            <div><dt>Estimated AI cost this month</dt><dd>{me.costs.since ? `$${me.costs.usd.toFixed(2)}${me.costs.builds ? ` over ${me.costs.builds} requests, about $${(me.costs.usd / me.costs.builds).toFixed(2)} each` : ''}` : 'Counting starts with your next build'}</dd></div>
+            <div><dt>Email</dt><dd>{me.email_ready ? 'On' : 'Not set up'}</dd></div>
+            <div><dt>Payments</dt><dd>{!b.ready ? 'Not set up' : b.test ? 'Test mode' : 'Live'}</dd></div>
+          </dl>
+          {me.costs.since > 0 && <small>An estimate from list prices{me.costs.unknown ? ', and some models are not included' : ''}. OpenAI's usage page has the exact figure.</small>}
+          {me.email_ready && <button onClick={test} disabled={busy}>Send me a test email</button>}
+          {mail && <p role="status">{mail}</p>}
+        </section>
+      )}
     </main>
   )
 }
@@ -761,12 +1137,12 @@ function Projects({ me, onOpen, onFail }) {
   const [busy, setBusy] = useState(false)
   const box = useRef(null)
   useEffect(() => { api('GET', 'projects').then(setList).catch((e) => { setList([]); onFail(e) }) }, [])
-  const start = async (e) => {
-    e.preventDefault()
+  const start = async (how) => {
+    if (!text.trim()) return box.current.focus()
     setBusy(true)
     try {
       const { id } = await api('POST', 'projects')
-      try { await api('POST', `projects/${id}/build`, { prompt: text }) }
+      try { await api('POST', `projects/${id}/${how}`, { prompt: text }) }
       catch (err) { api('DELETE', 'projects/' + id).catch(() => {}); throw err }
       onOpen(id)
     } catch (err) { onFail(err); setBusy(false) }
@@ -800,17 +1176,18 @@ function Projects({ me, onOpen, onFail }) {
           ))}
         </ul>
       </>}
-      <form className="panel start" onSubmit={start}>
+      <form className="panel start" onSubmit={(e) => { e.preventDefault(); start('build') }}>
         <label><span className="ask-title">{list.length ? 'Start a new project' : 'What do you want to build?'}</span>
           <textarea ref={box} rows={4} maxLength={8000} required value={text} onChange={(e) => setText(e.target.value)} placeholder="For example: a website for a bakery in Leeds, with a menu, opening hours and a contact form" /></label>
         <button className="primary" disabled={busy || !text.trim()}>{busy ? 'Starting…' : 'Create and build'}</button>
-        <small>{list.length > 0 && 'To change something you already have, open it above. '}{Math.max(0, me.limit - me.used)} of {me.limit} AI builds left today.</small>
+        <button type="button" disabled={busy || !text.trim()} onClick={() => start('plan')}>Plan a larger project first</button>
+        <small>{list.length > 0 && 'To change something you already have, open it above. '}{Math.max(0, me.limit - me.used)} of {me.limit} AI builds left this month.</small>
       </form>
     </main>
   )
 }
 
-function Publish({ project, busy, act, onFail }) {
+function Publish({ project, me, busy, act, onFail }) {
   const { site, domain, unread } = project
   const [slug, setSlug] = useState(site ? site.slug : project.name.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, ''))
   const [list, setList] = useState(null)
@@ -843,6 +1220,7 @@ function Publish({ project, busy, act, onFail }) {
       </form>
       <section>
         <div className="top"><h2>Enquiries</h2><button onClick={load}>Refresh</button></div>
+        <p className="muted">{me.email_ready ? `New enquiries are also emailed to ${me.email}.` : 'Check here for new messages.'}</p>
         {list && !list.length && <p className="muted">Messages sent through your site's contact form appear here. If your site has no form, ask Verixo to add one, then publish.</p>}
         <ul className="inbox">{(list || []).map((e) => (
           <li key={e.id} className={e.seen ? '' : 'new'}>
@@ -856,7 +1234,7 @@ function Publish({ project, busy, act, onFail }) {
   )
 }
 
-const STAGES = { start: 'Designing and writing the first files', pages: 'Writing the other pages, all at once', fixing: 'Checking and fixing' }
+const STAGES = { planning: 'Making a plan', start: 'Designing and writing the first files', pages: 'Writing the other pages, all at once', fixing: 'Checking and fixing' }
 function Progress({ project, onPreview }) {
   const p = project.progress
   const ready = p && p.files.some((f) => f.done && /\.html?$/i.test(f.path))
@@ -869,27 +1247,68 @@ function Progress({ project, onPreview }) {
   )
 }
 
-function Chat({ project, busy, onBuild, onPreview }) {
+function Plan({ project, busy, act, onRun }) {
+  const { plan, progress } = project
+  const [edit, setEdit] = useState(null)
+  const left = plan.tasks.filter((t) => !t.done), done = plan.tasks.length - left.length
+  const running = busy && progress && progress.task !== undefined
+  const change = (i, key, value) => setEdit(edit.map((t, n) => (n === i ? { ...t, [key]: value } : t)))
+  const save = async () => { if (await act('PUT', 'plan', { tasks: edit })) setEdit(null) }
+  if (edit) return (
+    <div className="plan">
+      <h2>Edit the plan</h2>
+      {edit.map((t, i) => (
+        <fieldset key={i}><legend>Task {done + i + 1}</legend>
+          <input aria-label="Task title" value={t.title} maxLength={120} onChange={(e) => change(i, 'title', e.target.value)} />
+          <textarea aria-label="Task details" rows={4} maxLength={3000} value={t.detail} onChange={(e) => change(i, 'detail', e.target.value)} />
+          <div className="row">
+            <button disabled={!i} onClick={() => { const l = [...edit]; [l[i - 1], l[i]] = [l[i], l[i - 1]]; setEdit(l) }}>Move up</button>
+            <button className="link danger" onClick={() => setEdit(edit.filter((_, n) => n !== i))}>Remove</button>
+          </div>
+        </fieldset>))}
+      <div className="row"><button onClick={() => setEdit([...edit, { title: '', detail: '' }])}>Add task</button><button onClick={() => setEdit(null)}>Cancel</button><button className="primary" disabled={busy} onClick={save}>Save plan</button></div>
+    </div>
+  )
+  return (
+    <div className="plan">
+      <h2>{left.length ? 'Your plan' : 'Plan finished'}</h2>
+      <p className="muted">{plan.summary}</p>
+      <ol>{plan.tasks.map((t, i) => {
+        const now = running && progress.task === i
+        return <li key={i} className={t.done ? 'done' : now ? 'now' : ''}><details><summary>{t.title}<span>{t.done ? 'Done' : now ? 'Building…' : ''}</span></summary><p>{t.detail}</p></details></li>
+      })}</ol>
+      {plan.note && !busy && <p className="warn">{plan.note}</p>}
+      {running ? <button disabled={progress.stopping} onClick={() => act('POST', 'plan-stop')}>{progress.stopping ? 'Stopping after this task' : 'Stop after this task'}</button>
+        : left.length > 0 && <>
+          <button className="primary" disabled={busy} onClick={() => onRun(false)}>{done ? 'Continue' : 'Build all'} · {plural(left.length, 'build')}</button>
+          <div className="row"><button disabled={busy} onClick={() => onRun(true)}>Next task only</button><button disabled={busy} onClick={() => setEdit(left.map(({ title, detail }) => ({ title, detail })))}>Edit</button></div>
+        </>}
+      {!running && <button className="link danger" disabled={busy} onClick={() => window.confirm('Remove this plan? Everything already built stays.') && act('DELETE', 'plan')}>Remove plan</button>}
+    </div>
+  )
+}
+
+function Chat({ project, busy, act, onBuild, onRun, onPreview }) {
   const [text, setText] = useState('')
   const end = useRef(null)
   useEffect(() => { end.current?.scrollIntoView({ block: 'end' }) }, [project.messages.length, busy, project.progress?.files.length])
-  const send = async () => { if (text.trim() && !busy && (await onBuild(text.trim()))) setText('') }
+  const send = async (how) => {
+    if (!text.trim() || busy) return
+    if (how === 'plan' && project.plan?.tasks.some((t) => !t.done) && !window.confirm('This replaces your current plan. Continue?')) return
+    if (await onBuild(text.trim(), how)) setText('')
+  }
   return (
     <div className="chat">
       <div className="log" aria-live="polite">
-        {!project.messages.length && !busy && (
-          <div className="empty">
-            <p>What should Verixo build?</p>
-            <p className="muted">For a large project, start with one part, such as the home page, then add the next.</p>
-          </div>
-        )}
+        {!project.messages.length && !busy && <div className="empty"><p>What should Verixo build?</p><p className="muted">Build makes it straight away. Plan first splits a larger project into tasks you approve.</p></div>}
         {project.messages.map((m) => <p key={m.id} className={'msg ' + m.role}>{m.content}</p>)}
+        {project.plan && !(busy && project.progress?.stage === 'planning') && <Plan key={project.plan.goal + project.plan.tasks.length} project={project} busy={busy} act={act} onRun={onRun} />}
         {busy && <Progress project={project} onPreview={onPreview} />}
         <div ref={end} />
       </div>
-      <form className="ask" onSubmit={(e) => { e.preventDefault(); send() }}>
-        <textarea aria-label="Describe what to build or change" placeholder="Describe what to build or change" rows={3} maxLength={8000} value={text} onChange={(e) => setText(e.target.value)} />
-        <button className="primary" disabled={busy || !text.trim()}>{busy ? 'Building…' : 'Build'}</button>
+      <form className="ask" onSubmit={(e) => { e.preventDefault(); send('build') }}>
+        <textarea aria-label="Describe what to build or change" placeholder="Describe what to build or change" rows={2} maxLength={8000} value={text} onChange={(e) => setText(e.target.value)} />
+        <div className="row"><button type="button" disabled={busy || !text.trim()} onClick={() => send('plan')}>Plan first</button><button className="primary" disabled={busy || !text.trim()}>{busy ? 'Building…' : 'Build'}</button></div>
       </form>
     </div>
   )
@@ -969,7 +1388,7 @@ function History({ project, busy, act }) {
   )
 }
 
-function Workspace({ id, onBack, onMe, onFail }) {
+function Workspace({ id, me, onBack, onMe, onFail }) {
   const [project, setProject] = useState(null)
   const [tab, setTab] = useState('chat')
   const [sending, setSending] = useState(false)
@@ -994,10 +1413,10 @@ function Workspace({ id, onBack, onMe, onFail }) {
     try { setProject(await api(method, `projects/${id}/${action}`, body)); return true }
     catch (e) { onFail(e); return false } finally { setSending(false) }
   }
-  const build = async (prompt) => {
+  const build = async (prompt, how = 'build', more) => {
     setSending(true)
     try {
-      const out = await api('POST', `projects/${id}/build`, { prompt })
+      const out = await api('POST', `projects/${id}/${how}`, more || { prompt })
       setProject(out.project); onMe(out.me)
       return true
     } catch (e) { onFail(e); return false } finally { setSending(false) }
@@ -1014,11 +1433,11 @@ function Workspace({ id, onBack, onMe, onFail }) {
       <nav className="tabs">
         {tabs.map(([key, label]) => <button key={key} className={'t-' + key} aria-current={tab === key} onClick={() => setTab(key)}>{label}</button>)}
       </nav>
-      <section className="left"><Chat project={project} busy={busy} onBuild={build} onPreview={() => setTab('preview')} /></section>
+      <section className="left"><Chat project={project} busy={busy} act={act} onBuild={build} onRun={(only) => build('', 'plan-run', { only })} onPreview={() => setTab('preview')} /></section>
       <section className="right">
         <div hidden={tab !== 'preview' && tab !== 'chat'}><Preview files={project.files} /></div>
         <div hidden={tab !== 'files'}><Files project={project} busy={busy} act={act} /></div>
-        {tab === 'publish' && <div><Publish project={project} busy={busy} act={act} onFail={onFail} /></div>}
+        {tab === 'publish' && <div><Publish project={project} me={me} busy={busy} act={act} onFail={onFail} /></div>}
         <div hidden={tab !== 'history'}><History project={project} busy={busy} act={act} /></div>
       </section>
     </main>
@@ -1035,6 +1454,7 @@ export default function App() {
     window.addEventListener('hashchange', sync)
     return () => window.removeEventListener('hashchange', sync)
   }, [])
+  const token = (/^reset=([a-f0-9]{64})$/.exec(open) || [])[1]
   const go = (id) => { window.location.hash = id; setOpen(id) }
   const fail = (e) => { if (e.status === 401) setMe(null); setError(e.message) }
   const signOut = async () => { try { await api('POST', 'logout'); go(''); setMe(null) } catch (e) { fail(e) } }
@@ -1042,11 +1462,11 @@ export default function App() {
     <>
       {error && <div className="toast" role="alert"><span>{error}</span><button onClick={() => setError('')}>Close</button></div>}
       {me === undefined && <p className="empty">Loading…</p>}
-      {me === null && <Auth onDone={(u) => { setError(''); setMe(u) }} />}
-      {me && (
+      {me !== undefined && (token || me === null) && <Auth key={token || 'auth'} token={token} onDone={(u) => { setError(''); if (token) go(''); setMe(u) }} />}
+      {me && !token && (
         <div className="app">
-          <header><Logo /><span className="who">{me.name}</span><button className="link" onClick={signOut}>Sign out</button></header>
-          {open ? <Workspace key={open} id={open} onBack={() => go('')} onMe={setMe} onFail={fail} /> : <Projects me={me} onOpen={go} onFail={fail} />}
+          <header><Logo /><button className="link who" onClick={() => go('account')} aria-label="Your account">{me.name}</button><button className="link" onClick={signOut}>Sign out</button></header>
+          {/^account/.test(open) ? <Account me={me} onMe={setMe} onFail={fail} onBack={() => go('')} /> : open ? <Workspace key={open} id={open} me={me} onBack={() => go('')} onMe={setMe} onFail={fail} /> : <Projects me={me} onOpen={go} onFail={fail} />}
         </div>
       )}
     </>
@@ -1137,7 +1557,7 @@ input, select, textarea { background: var(--bg); width: 100%; min-width: 0; }
 
 .app { height: 100dvh; display: flex; flex-direction: column; }
 header { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
-.who { margin-left: auto; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who { margin-left: auto; min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .home { width: 100%; max-width: 1000px; margin: 0 auto; padding: 28px 16px; overflow: auto; }
 .home h1 { font-size: 28px; }
 .top { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
@@ -1184,7 +1604,7 @@ dd { white-space: pre-wrap; overflow-wrap: anywhere; }
 .steps li { display: flex; justify-content: space-between; gap: 20px; color: var(--muted); }
 .steps .done { color: var(--text); }
 .steps .done span { color: #5fd68b; }
-.ask { display: flex; gap: 8px; align-items: flex-end; padding: 10px; border-top: 1px solid var(--line); background: var(--panel); }
+.ask { display: grid; gap: 8px; padding: 10px; border-top: 1px solid var(--line); background: var(--panel); }
 .ask textarea { resize: none; }
 .preview select { border-radius: 0; border-width: 0 0 1px; }
 .preview iframe { flex: 1; width: 100%; border: 0; background: #fff; }
@@ -1208,6 +1628,29 @@ dd { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .files .bar { flex-wrap: wrap; }
 .files .bar select { flex: 1 1 160px; }
+.ask .row { flex-wrap: nowrap; }
+.ask .row button { flex: 1; }
+.plan { display: grid; gap: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+.plan h2 { font-size: 20px; }
+.plan ol { margin: 0; padding: 0; list-style: none; counter-reset: task; }
+.plan li { border-top: 1px solid var(--line); counter-increment: task; }
+.plan summary { display: flex; gap: 10px; align-items: baseline; min-height: 44px; padding: 10px 0; cursor: pointer; }
+.plan summary::before { content: counter(task); color: var(--muted); min-width: 1.4em; font-variant-numeric: tabular-nums; }
+.plan summary span { margin-left: auto; white-space: nowrap; font-size: 14px; }
+.plan details p { padding: 0 0 12px 2.1em; color: var(--muted); }
+.plan .done summary { color: var(--muted); }
+.plan .done span { color: #5fd68b; }
+.plan .now span, .plan .now summary { color: var(--gold); }
+fieldset { display: grid; gap: 8px; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
+legend { padding: 0 6px; color: var(--muted); font-size: 14px; }
+.account { display: grid; gap: 18px; align-content: start; max-width: 640px; }
+.account .top { margin: 0; }
+.account .panel { align-content: start; }
+.price { font-size: 32px; font-weight: 700; }
+.price span { font-size: 16px; font-weight: 400; }
+.ticks { display: grid; gap: 6px; padding-left: 20px; list-style: disc; }
+progress { width: 100%; height: 10px; accent-color: var(--gold); }
+.notice { border: 1px solid var(--gold); border-radius: 10px; padding: 8px 14px; }
 VERIXO_FILE
 OUT=$(mktemp -d)
 cd "$REPO"
@@ -1220,7 +1663,7 @@ say "Starting the new backend"
 cp "$REPO/server/index.js" "$BACK/server.js"
 node --check "$BACK/server.js"
 restart
-healthy '"version":"1.3"'
+healthy '"version":"1.4"'
 
 if ! grep -qF "*.$DOMAIN" "$CADDY"; then
   say "Setting up addresses for published sites"
@@ -1241,7 +1684,7 @@ rm -rf "$WEB"; cp -a "$OUT/dist" "$WEB"; rm -rf "$OUT"
 trap - ERR
 echo "$B" > "$SAFE/latest"
 
-say "DONE. Verixo 1.3 is live."
+say "DONE. Verixo 1.4 is live."
 CODE=$(grep '^VERIXO_INVITE_CODE=' "$BACK/.env" | cut -d= -f2 || true)
 if [ -n "$CODE" ]; then echo "Sign-ups are open with this invite code (keep it private):  $CODE"; else echo "Sign-ups are closed."; fi
 curl -fsS http://127.0.0.1:3000/api/health | grep -q '"ai":true' || echo "The AI key is not set yet. Run:  bash $REPO/verixo-step1.sh key"
