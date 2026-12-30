@@ -214,7 +214,7 @@ function ownProject(user, id) {
 }
 const filesOf = (id) => all('SELECT path, content FROM files WHERE project_id = ? ORDER BY path', id).map((f) => ({ path: f.path, content: f.content }));
 const view = (p) => ({
-  id: p.id, name: p.name, updated: p.updated, building: building.has(p.id), files: filesOf(p.id),
+  id: p.id, name: p.name, updated: p.updated, building: building.has(p.id), progress: progressOf(p.id), files: filesOf(p.id),
   messages: all('SELECT id, role, content, created FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 100', p.id).reverse(),
   versions: all('SELECT id, label, created FROM versions WHERE project_id = ? ORDER BY id DESC', p.id),
 });
@@ -238,7 +238,7 @@ function checkSize(id) {
 
 // ---------- AI ----------
 const SYSTEM = `You are Verixo Dev AI, an expert software builder working on one project made of many files.
-Reply with a single JSON object: {"message": string, "files": [{"path": string, "content": string}], "delete": [string]}
+Reply with a single JSON object: {"message": string, "files": [{"path": string, "content": string}], "delete": [string], "next": [{"path": string, "brief": string}]}
 Rules:
 - "files" holds only files you create or change, each with its COMPLETE new content. Never abbreviate or leave placeholders.
 - Leave unrelated files alone. Use "delete" only when asked to or when a file is replaced.
@@ -248,10 +248,13 @@ Rules:
 - Write full, specific copy for each page. Mark facts you do not know, such as a phone number, clearly as placeholders. Do not invent customer reviews, statistics or certifications.
 - Only link to files that exist or that you create in this reply. Do not link to image files; use CSS, inline SVG or gradients.
 - "message" is a short plain-language summary of what you did, what does not work yet, and the best next step.
-- If the request is too large for one reply, build the first complete, working part and list the remaining parts in "message".
+- When several new pages are needed, work in two passes so the person sees something quickly. In "files", return only the shared stylesheet, any shared script, and the home page, all finished. List each remaining new page in "next" (at most 8) with a specific brief of its sections and content. Those pages are written straight afterwards using your home page and stylesheet as the pattern, so make the stylesheet cover what they need, such as forms, card grids and page headings. Link to them already, and write "message" as if they are finished.
+- Leave "next" empty for small changes, single pages and questions.
+- If the request needs more than that, build the first complete, working part and list the remaining parts in "message".
 - If the request is only a question, answer in "message" and leave "files" empty.`;
 
-const building = new Set();
+const building = new Map();
+const progressOf = (id) => { const b = building.get(id); return b ? { stage: b.stage, seconds: Math.round((Date.now() - b.started) / 1000), files: [...b.files].map(([path, done]) => ({ path, done })) } : null; };
 function takeCredit(userId) {
   tx(() => {
     const total = get('SELECT COALESCE(SUM(n), 0) t FROM usage WHERE day = ?', today()).t;
@@ -261,41 +264,72 @@ function takeCredit(userId) {
   const day = today();
   return () => run('UPDATE usage SET n = MAX(0, n - 1) WHERE day = ? AND user_id = ?', day, userId);
 }
-const SCHEMA = { name: 'build', strict: true, schema: { type: 'object', additionalProperties: false, required: ['message', 'files', 'delete'], properties: {
+const SCHEMA = { name: 'build', strict: true, schema: { type: 'object', additionalProperties: false, required: ['message', 'files', 'delete', 'next'], properties: {
+  next: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['path', 'brief'], properties: { path: { type: 'string' }, brief: { type: 'string' } } } },
   message: { type: 'string' }, delete: { type: 'array', items: { type: 'string' } },
   files: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
 } } };
-async function callAI(messages) {
-  const payload = { model: MODEL, response_format: { type: 'json_schema', json_schema: SCHEMA }, messages };
+const EFFORT = process.env.VERIXO_EFFORT || 'low';
+let sendEffort = !/^gpt-4/.test(MODEL);
+async function openStream(messages) {
+  const payload = { model: MODEL, stream: true, response_format: { type: 'json_schema', json_schema: SCHEMA }, messages };
   if (!/^gpt-4/.test(MODEL)) payload.max_completion_tokens = 60000;
-  let r, data;
+  if (sendEffort) payload.reasoning_effort = EFFORT;
+  const r = await fetch(AI_URL + '/chat/completions', {
+    method: 'POST', signal: AbortSignal.timeout(600000),
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.OPENAI_API_KEY },
+    body: JSON.stringify(payload),
+  });
+  if (r.ok) return r;
+  const detail = await r.text().catch(() => '');
+  if (r.status === 400 && sendEffort && /reasoning/i.test(detail)) { sendEffort = false; return openStream(messages); }
+  console.error('AI error', r.status, detail.slice(0, 300).replace(/sk-[\w*-]+/g, 'sk-***'));
+  const e = new Fail(502, r.status === 401 ? 'The AI key was rejected. The site owner needs to update it.'
+    : r.status === 429 ? 'The AI account is out of credit or too busy. Please try again later.'
+    : r.status === 404 || r.status === 403 ? `This AI account cannot use the model ${MODEL}.` : 'The AI could not complete this request.');
+  e.refund = true;
+  throw e;
+}
+async function callAI(messages, onFile = () => {}) {
+  let raw = '', finish = '', from = 0;
   try {
-    r = await fetch(AI_URL + '/chat/completions', {
-      method: 'POST', signal: AbortSignal.timeout(600000),
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.OPENAI_API_KEY },
-      body: JSON.stringify(payload),
-    });
-    if (r.ok) data = await r.json();
+    const r = await openStream(messages), read = new TextDecoder();
+    let rest = '';
+    const line = (l) => {
+      if (!l.startsWith('data:')) return;
+      const data = l.slice(5).trim();
+      if (!data || data === '[DONE]') return;
+      const part = JSON.parse(data);
+      if (part.error) throw new Error(part.error.message || 'stream error');
+      const c = (part.choices || [])[0];
+      if (!c) return;
+      if (c.finish_reason) finish = c.finish_reason;
+      if (c.delta && c.delta.content) {
+        raw += c.delta.content;
+        // A new file starts in the answer: "path":"about.html","content":
+        const seen = /"path"\s*:\s*"([^"\\]{1,200})"\s*,\s*"content"/g; seen.lastIndex = from;
+        for (let m; (m = seen.exec(raw));) { from = seen.lastIndex; onFile(m[1]); }
+      }
+    };
+    for await (const chunk of r.body) {
+      rest += read.decode(chunk, { stream: true });
+      const lines = rest.split('\n'); rest = lines.pop();
+      lines.forEach(line);
+    }
+    line(rest);
   } catch (e) {
+    if (e instanceof Fail) throw e;
     console.error('AI request failed:', e.message);
     throw new Fail(504, 'The AI took too long or could not be reached. Please try again.');
   }
-  if (!r.ok) {
-    const detail = await r.text().catch(() => '');
-    console.error('AI error', r.status, detail.slice(0, 300).replace(/sk-[\w*-]+/g, 'sk-***'));
-    const e = new Fail(502, r.status === 401 ? 'The AI key was rejected. The site owner needs to update it.'
-      : r.status === 429 ? 'The AI account is out of credit or too busy. Please try again later.'
-      : r.status === 404 || r.status === 403 ? `This AI account cannot use the model ${MODEL}.` : 'The AI could not complete this request.');
-    e.refund = true;
-    throw e;
-  }
-  const choice = (data.choices || [])[0] || {};
-  if (choice.finish_reason === 'length') throw new Fail(422, 'That was too much for one build. Ask for one part at a time, for example "build the login page first".');
+  if (finish === 'length') throw new Fail(422, 'That was too much for one build. Ask for one part at a time, for example "build the login page first".');
   let out;
-  try { out = JSON.parse(choice.message.content); } catch { throw new Fail(502, 'The AI sent an unreadable answer. Please try again.'); }
-  const files = (Array.isArray(out.files) ? out.files : []).map((f) => ({ path: cleanPath(f && f.path), content: f.content }));
+  try { out = JSON.parse(raw); } catch { throw new Fail(502, 'The AI sent an unreadable answer. Please try again.'); }
+  const list = (v) => (Array.isArray(v) ? v : []);
+  const files = list(out.files).map((f) => ({ path: cleanPath(f && f.path), content: f.content }));
   if (files.some((f) => typeof f.content !== 'string')) throw new Fail(502, 'The AI sent an unreadable answer. Please try again.');
-  return { files, remove: (Array.isArray(out.delete) ? out.delete : []).map(cleanPath), message: String(out.message || 'Done.').slice(0, 8000), raw: choice.message.content };
+  return { files, remove: list(out.delete).map(cleanPath), message: String(out.message || 'Done.').slice(0, 8000), raw,
+    next: list(out.next).slice(0, 8).map((n) => ({ path: cleanPath(n && n.path), brief: String(n.brief || '').slice(0, 3000) })) };
 }
 // Finds pages without any design and links to files that do not exist.
 function problems(map, changed) {
@@ -319,35 +353,73 @@ function problems(map, changed) {
   }
   return [...new Set(found)].slice(0, 30);
 }
-async function askAI(project, prompt) {
+// Builds in passes and saves each finished file at once, so the preview fills in as it goes.
+async function runBuild(p, prompt, job) {
   let room = CONTEXT;
-  const shown = [], hidden = [], current = filesOf(project.id);
+  const shown = [], hidden = [], current = filesOf(p.id);
   for (const f of current) {
     if (f.content.length <= room) { room -= f.content.length; shown.push(f); } else hidden.push(f.path);
   }
-  const history = all('SELECT role, content FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 13', project.id).slice(1).reverse()
+  const history = all('SELECT role, content FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 13', p.id).slice(1).reverse()
     .map((m) => ({ role: m.role, content: m.content.slice(0, 4000) }));
-  const state = `Today is ${today()}.\nProject: ${project.name}\nCurrent files (JSON):\n${JSON.stringify(shown)}` +
+  const head = `Today is ${today()}.\nProject: ${p.name}\n`;
+  const state = head + `Current files (JSON):\n${JSON.stringify(shown)}` +
     (hidden.length ? `\nThese files exist but were too large to show. Do not overwrite them: ${hidden.join(', ')}` : '');
+  const seen = (path) => { if (!job.files.get(path)) job.files.set(path, false); };
+  const changed = new Set();
+  const save = (files, remove = []) => {
+    if (files.some((f) => hidden.includes(f.path))) throw new Fail(422, 'The AI tried to replace a file it could not fully read.');
+    if (!files.length && !remove.length) return;
+    tx(() => {
+      if (!job.saved) saveVersion(p.id, 'Before: ' + prompt);
+      for (const f of remove) run('DELETE FROM files WHERE project_id = ? AND path = ?', p.id, f);
+      for (const f of files) putFile(p.id, f.path, f.content);
+      checkSize(p.id); touch(p.id);
+    });
+    job.saved = true;
+    for (const f of files) { changed.add(f.path); job.files.set(f.path, true); }
+  };
+
   const talk = [{ role: 'system', content: SYSTEM }, ...history, { role: 'user', content: state + '\n\nRequest: ' + prompt }];
-  const guard = (o) => { if (o.files.some((f) => hidden.includes(f.path))) throw new Fail(422, 'The AI tried to replace a file it could not fully read, so nothing was changed.'); };
-  const out = await callAI(talk);
-  guard(out);
-  const files = new Map(out.files.map((f) => [f.path, f.content]));
-  const remove = new Set(out.remove.filter((f) => !files.has(f)));
-  const merged = () => { const m = new Map(current.map((f) => [f.path, f.content])); for (const f of remove) m.delete(f); for (const [k, v] of files) m.set(k, v); return m; };
-  let bad = problems(merged(), files.keys()), message = out.message;
+  const out = await callAI(talk, seen);
+  const made = new Set(out.files.map((f) => f.path));
+  save(out.files, out.remove.filter((f) => !made.has(f)));
+  let message = out.message;
+
+  const next = out.next.filter((n, i, l) => !made.has(n.path) && l.findIndex((x) => x.path === n.path) === i);
+  if (next.length) {
+    job.stage = 'pages';
+    next.forEach((n) => seen(n.path));
+    const pattern = JSON.stringify(out.files.length ? out.files : shown);
+    const site = next.map((n) => n.path).join(', ');
+    const failed = [];
+    await Promise.all(next.map(async (n) => {
+      const ask = `${head}The original request: ${prompt}\n\nFinished files to match (JSON):\n${pattern}\n\nWrite only ${n.path}, complete, reusing the same header, navigation, footer, stylesheet and classes. Other pages being written now: ${site}. If you need extra styles, put them in a <style> element in this page. Return just this one file, with "next" and "delete" empty.\nBrief: ${n.brief}`;
+      try {
+        const page = await callAI([{ role: 'system', content: SYSTEM }, { role: 'user', content: ask }]);
+        const file = page.files.find((f) => f.path === n.path) || (page.files.length === 1 && { path: n.path, content: page.files[0].content });
+        if (!file) throw new Error('no file returned');
+        save([file]);
+      } catch (e) { console.error('Page failed:', n.path, e.message); failed.push(n.path); job.files.delete(n.path); }
+    }));
+    if (failed.length) message += `\n\nI could not finish: ${failed.join(', ')}. Ask me to build ${failed.length > 1 ? 'them' : 'it'} again.`;
+    for (const f of failed) job.failed.add(f);
+  }
+
+  const now = () => new Map(filesOf(p.id).map((f) => [f.path, f.content]));
+  const check = () => problems(now(), changed).filter((x) => ![...job.failed].some((f) => x.includes(`links to ${f},`)));
+  let bad = check();
   if (bad.length) {
+    job.stage = 'fixing';
     try {
-      const fix = await callAI([...talk, { role: 'assistant', content: out.raw },
-        { role: 'user', content: 'An automatic check found these problems in your work:\n- ' + bad.join('\n- ') + '\nFix all of them. Return only the files you add or change, each complete.' }]);
-      guard(fix);
-      for (const f of fix.files) { files.set(f.path, f.content); remove.delete(f.path); }
-      bad = problems(merged(), files.keys());
+      const files = now(), parts = [...changed].map((path) => ({ path, content: files.get(path) }));
+      const fix = await callAI([{ role: 'system', content: SYSTEM }, { role: 'user', content: `${head}The original request: ${prompt}\n\nFiles you just wrote (JSON):\n${JSON.stringify(parts)}\n\nAn automatic check found these problems in your work:\n- ${bad.join('\n- ')}\nFix all of them. Return only the files you add or change, each complete, with "next" empty.` }], seen);
+      save(fix.files);
+      bad = check();
     } catch (e) { console.error('Repair failed:', e.message); }
     if (bad.length) message += '\n\nStill to fix:\n- ' + bad.slice(0, 5).join('\n- ');
   }
-  return { files: [...files].map(([path, content]) => ({ path, content })), remove: [...remove], message };
+  return message;
 }
 
 // ---------- zip export ----------
@@ -372,7 +444,7 @@ function zip(files) {
 
 // ---------- routes ----------
 const routes = {
-  'GET health': () => ({ ok: true, version: '1.1', model: MODEL, ai: !!process.env.OPENAI_API_KEY }),
+  'GET health': () => ({ ok: true, version: '1.2', model: MODEL, ai: !!process.env.OPENAI_API_KEY }),
   'POST signup': async ({ req, res, body }) => {
     throttle(req);
     const code = process.env.VERIXO_INVITE_CODE;
@@ -450,25 +522,19 @@ const routes = {
     if (!process.env.OPENAI_API_KEY) throw new Fail(503, 'The AI key is not set up yet.');
     idle(p);
     const refund = takeCredit(u.id);
-    building.add(p.id);
+    const job = { stage: 'start', started: Date.now(), files: new Map(), failed: new Set(), saved: false };
+    building.set(p.id, job);
     say(p.id, 'user', prompt); touch(p.id);
     // The build carries on by itself, so a locked phone or lost signal does not stop it.
     (async () => {
       try {
-        const out = await askAI(p, prompt);
-        tx(() => {
-          if (out.files.length || out.remove.length) {
-            saveVersion(p.id, 'Before: ' + prompt);
-            for (const f of out.remove) run('DELETE FROM files WHERE project_id = ? AND path = ?', p.id, f);
-            for (const f of out.files) putFile(p.id, f.path, f.content);
-            checkSize(p.id);
-          }
-          say(p.id, 'assistant', out.message); touch(p.id);
-        });
+        const message = await runBuild(p, prompt, job);
+        say(p.id, 'assistant', message); touch(p.id);
       } catch (e) {
         if (!(e instanceof Fail)) console.error(e);
-        if (e.refund) refund();
-        say(p.id, 'assistant', 'Nothing was changed. ' + (e instanceof Fail ? e.message : 'Something went wrong. Please try again.'));
+        if (e.refund && !job.saved) refund();
+        const why = e instanceof Fail ? e.message : 'Something went wrong. Please try again.';
+        say(p.id, 'assistant', (job.saved ? 'This build stopped part way. You can go back in History. ' : 'Nothing was changed. ') + why);
       } finally { building.delete(p.id); }
     })().catch(console.error);
     return { project: view(project()), me: profile(u) };
@@ -618,10 +684,23 @@ function Projects({ me, onOpen, onFail }) {
   )
 }
 
-function Chat({ project, busy, onBuild }) {
+const STAGES = { start: 'Designing and writing the first files', pages: 'Writing the other pages, all at once', fixing: 'Checking and fixing' }
+function Progress({ project, onPreview }) {
+  const p = project.progress
+  const ready = p && p.files.some((f) => f.done && /\.html?$/i.test(f.path))
+  return (
+    <div className="msg assistant">
+      <p className="working">{p ? STAGES[p.stage] : 'Starting'}{p ? ` · ${Math.floor(p.seconds / 60)}:${String(p.seconds % 60).padStart(2, '0')}` : ''}</p>
+      {p && p.files.length > 0 && <ul className="steps">{p.files.map((f) => <li key={f.path} className={f.done ? 'done' : ''}>{f.path}<span>{f.done ? 'Ready' : 'Writing…'}</span></li>)}</ul>}
+      {ready ? <button onClick={onPreview}>See it now</button> : <small>You can leave this page and come back.</small>}
+    </div>
+  )
+}
+
+function Chat({ project, busy, onBuild, onPreview }) {
   const [text, setText] = useState('')
   const end = useRef(null)
-  useEffect(() => { end.current?.scrollIntoView({ block: 'end' }) }, [project.messages.length, busy])
+  useEffect(() => { end.current?.scrollIntoView({ block: 'end' }) }, [project.messages.length, busy, project.progress?.files.length])
   const send = async () => { if (text.trim() && !busy && (await onBuild(text.trim()))) setText('') }
   return (
     <div className="chat">
@@ -633,7 +712,7 @@ function Chat({ project, busy, onBuild }) {
           </div>
         )}
         {project.messages.map((m) => <p key={m.id} className={'msg ' + m.role}>{m.content}</p>)}
-        {busy && <p className="msg assistant working">Building and checking. This can take several minutes. You can leave this page and come back.</p>}
+        {busy && <Progress project={project} onPreview={onPreview} />}
         <div ref={end} />
       </div>
       <form className="ask" onSubmit={(e) => { e.preventDefault(); send() }}>
@@ -729,10 +808,11 @@ function Workspace({ id, onBack, onMe, onFail }) {
     const timer = setInterval(async () => {
       try {
         const next = await api('GET', 'projects/' + id)
+        setProject(next)
         if (next.building) return
-        clearInterval(timer); setProject(next); onMe(await api('GET', 'me'))
+        clearInterval(timer); onMe(await api('GET', 'me'))
       } catch (e) { if (e.status) { clearInterval(timer); onFail(e) } }
-    }, 3000)
+    }, 2000)
     return () => clearInterval(timer)
   }, [running, id])
   if (!project) return <main className="home"><p className="muted">Loading…</p></main>
@@ -761,7 +841,7 @@ function Workspace({ id, onBack, onMe, onFail }) {
       <nav className="tabs">
         {tabs.map(([key, label]) => <button key={key} className={'t-' + key} aria-current={tab === key} onClick={() => setTab(key)}>{label}</button>)}
       </nav>
-      <section className="left"><Chat project={project} busy={busy} onBuild={build} /></section>
+      <section className="left"><Chat project={project} busy={busy} onBuild={build} onPreview={() => setTab('preview')} /></section>
       <section className="right">
         <div hidden={tab !== 'preview' && tab !== 'chat'}><Preview files={project.files} /></div>
         <div hidden={tab !== 'files'}><Files project={project} busy={busy} act={act} /></div>
@@ -906,7 +986,11 @@ header { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 16px
 .log { flex: 1; min-height: 0; overflow: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
 .msg { max-width: 88%; padding: 10px 14px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--raise); align-self: flex-start; }
 .msg.user { align-self: flex-end; background: #1c4a86; }
-.working { color: var(--gold); }
+.working { color: var(--gold); font-variant-numeric: tabular-nums; }
+.steps { margin: 8px 0 12px; min-width: 220px; }
+.steps li { display: flex; justify-content: space-between; gap: 20px; color: var(--muted); }
+.steps .done { color: var(--text); }
+.steps .done span { color: #5fd68b; }
 .ask { display: flex; gap: 8px; align-items: flex-end; padding: 10px; border-top: 1px solid var(--line); background: var(--panel); }
 .ask textarea { resize: none; }
 .preview select { border-radius: 0; border-width: 0 0 1px; }
@@ -940,7 +1024,7 @@ say "Starting the new backend"
 cp "$REPO/server/index.js" "$BACK/server.js"
 node --check "$BACK/server.js"
 restart
-healthy '"version":"1.1"'
+healthy '"version":"1.2"'
 
 say "Publishing the new screens"
 chmod -R a+rX "$OUT/dist"
@@ -948,7 +1032,7 @@ rm -rf "$WEB"; cp -a "$OUT/dist" "$WEB"; rm -rf "$OUT"
 trap - ERR
 echo "$B" > "$SAFE/latest"
 
-say "DONE. Verixo 1.1 is live."
+say "DONE. Verixo 1.2 is live."
 CODE=$(grep '^VERIXO_INVITE_CODE=' "$BACK/.env" | cut -d= -f2 || true)
 if [ -n "$CODE" ]; then echo "Sign-ups are open with this invite code (keep it private):  $CODE"; else echo "Sign-ups are closed."; fi
 curl -fsS http://127.0.0.1:3000/api/health | grep -q '"ai":true' || echo "The AI key is not set yet. Run:  bash $REPO/verixo-step1.sh key"
