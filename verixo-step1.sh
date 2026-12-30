@@ -5,7 +5,7 @@
 #   bash verixo-step1.sh model NAME   choose the AI model, for example gpt-6-luna or gpt-6.2-sol
 #   bash verixo-step1.sh undo    go back to how things were before the install
 set -Eeuo pipefail
-REPO="$HOME/Verixo-dev"; BACK="$HOME/verixo-backend"; WEB="${VERIXO_WEB:-/var/www/verixo/dist}"; SAFE="$HOME/verixo-backups"
+REPO="$HOME/Verixo-dev"; BACK="$HOME/verixo-backend"; WEB="${VERIXO_WEB:-/var/www/verixo/dist}"; SAFE="$HOME/verixo-backups"; CADDY="${VERIXO_CADDYFILE:-/etc/caddy/Caddyfile}"; DOMAIN="${VERIXO_DOMAIN:-verixo.dev}"
 say() { printf '\n>> %s\n' "$*"; }
 die() { printf '\nSTOPPED: %s\n' "$*" >&2; exit 1; }
 
@@ -30,6 +30,7 @@ restore() {
   cp -a "$1/server.js" "$BACK/server.js"
   rm -rf "$REPO/src"; cp -a "$1/src" "$REPO/src"
   rm -rf "$WEB"; cp -a "$1/dist" "$WEB"
+  if [ -f "$1/Caddyfile" ] && ! cmp -s "$1/Caddyfile" "$CADDY"; then cp "$1/Caddyfile" "$CADDY"; systemctl reload caddy; fi
   restart
 }
 set_env() { # name value
@@ -39,7 +40,7 @@ set_env() { # name value
   chmod 600 "$BACK/.env.new"; mv "$BACK/.env.new" "$BACK/.env"
 }
 
-[ -f "$BACK/server.js" ] && [ -d "$REPO/src" ] && [ -d "$WEB" ] || die "The Verixo folders were not found where I expected."
+[ -f "$BACK/server.js" ] && [ -d "$REPO/src" ] && [ -d "$WEB" ] && [ -f "$CADDY" ] || die "The Verixo folders were not found where I expected."
 
 case "${1:-install}" in
 key)
@@ -72,7 +73,7 @@ fi
 
 say "Backing up"
 B="$SAFE/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$B"; chmod 700 "$SAFE"
-cp -a "$BACK/server.js" "$B/server.js"; cp -a "$REPO/src" "$B/src"; cp -a "$WEB" "$B/dist"
+cp -a "$BACK/server.js" "$B/server.js"; cp -a "$REPO/src" "$B/src"; cp -a "$WEB" "$B/dist"; cp "$CADDY" "$B/Caddyfile"
 CHANGED=0
 failed() { trap - ERR; [ "$CHANGED" = 1 ] && { say "Something failed. Putting everything back."; restore "$B"; }; die "The install did not finish. Your old version is still in place. Send Claude a screenshot."; }
 trap failed ERR
@@ -110,6 +111,8 @@ const AI_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').repl
 const USER_LIMIT = num(process.env.VERIXO_USER_DAILY, 10);
 const TOTAL_LIMIT = num(process.env.VERIXO_TOTAL_DAILY, 200);
 const SECURE = process.env.VERIXO_INSECURE_COOKIE !== '1';
+const DOMAIN = (process.env.VERIXO_DOMAIN || 'verixo.dev').toLowerCase();
+const COOKIE = SECURE ? '__Host-vx' : 'vx'; // the __Host- prefix stops published sites from setting it
 const SESSION_MS = 30 * 864e5;
 const MAX_FILES = 200, MAX_FILE = 400000, MAX_PROJECT = 3000000, CONTEXT = 120000, KEEP_VERSIONS = 30;
 
@@ -130,7 +133,11 @@ CREATE TABLE IF NOT EXISTS files(project_id TEXT NOT NULL REFERENCES projects(id
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, label TEXT NOT NULL, files TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS usage(day TEXT NOT NULL, user_id INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(day, user_id));
+CREATE TABLE IF NOT EXISTS sites(project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, slug TEXT UNIQUE NOT NULL, files TEXT NOT NULL, published INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS enquiries(id INTEGER PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, fields TEXT NOT NULL, page TEXT NOT NULL, created INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS enquiries_project ON enquiries(project_id, created);
 `);
+if (!db.prepare('PRAGMA table_info(projects)').all().some((c) => c.name === 'auto')) db.exec('ALTER TABLE projects ADD COLUMN auto INTEGER NOT NULL DEFAULT 0');
 const get = (q, ...a) => db.prepare(q).get(...a);
 const all = (q, ...a) => db.prepare(q).all(...a);
 const run = (q, ...a) => db.prepare(q).run(...a);
@@ -151,10 +158,11 @@ async function checkPass(pw, stored) {
 }
 const DUMMY = hashPass('not-a-real-password');
 
+const ipOf = (req) => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim();
 const attempts = new Map();
 setInterval(() => attempts.clear(), 15 * 60000).unref();
 function throttle(req) {
-  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim();
+  const ip = ipOf(req);
   const n = (attempts.get(ip) || 0) + 1;
   attempts.set(ip, n);
   if (n > 20) throw new Fail(429, 'Too many attempts. Please wait 15 minutes.');
@@ -188,8 +196,8 @@ function cleanPath(p) {
       p.split('/').some((s) => !s.trim() || s === '.' || s === '..')) throw new Fail(400, 'Invalid file name: ' + p.slice(0, 60));
   return p;
 }
-const cookieToken = (req) => (/(?:^|;\s*)vx=([a-f0-9]{64})/.exec(req.headers.cookie || '') || [])[1];
-const setCookie = (res, v, age) => res.setHeader('Set-Cookie', `vx=${v}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${SECURE ? '; Secure' : ''}`);
+const cookieToken = (req) => (new RegExp(`(?:^|;\\s*)${COOKIE}=([a-f0-9]{64})`).exec(req.headers.cookie || '') || [])[1];
+const setCookie = (res, v, age) => res.setHeader('Set-Cookie', `${COOKIE}=${v}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${SECURE ? '; Secure' : ''}`);
 function startSession(res, userId) {
   run('DELETE FROM sessions WHERE expires < ?', Date.now());
   const t = crypto.randomBytes(32).toString('hex');
@@ -213,8 +221,17 @@ function ownProject(user, id) {
   return p;
 }
 const filesOf = (id) => all('SELECT path, content FROM files WHERE project_id = ? ORDER BY path', id).map((f) => ({ path: f.path, content: f.content }));
-const view = (p) => ({
-  id: p.id, name: p.name, updated: p.updated, building: building.has(p.id), progress: progressOf(p.id), files: filesOf(p.id),
+const siteUrl = (slug) => `https://${slug}.${DOMAIN}`;
+const PLACEHOLDER = /\[\s*(?:placeholder|your |insert|add )|yourcompany|@example\.|\b0?\d{0,5}\s?0{6}\b/i;
+function siteOf(id, files) {
+  const s = get('SELECT slug, published, files FROM sites WHERE project_id = ?', id);
+  return s ? { slug: s.slug, url: siteUrl(s.slug), published: s.published, changed: s.files !== JSON.stringify(files) } : null;
+}
+const unread = (id) => get('SELECT COUNT(*) n FROM enquiries WHERE project_id = ? AND seen = 0', id).n;
+const view = (p, files = filesOf(p.id)) => ({
+  site: siteOf(p.id, files), domain: DOMAIN, unread: unread(p.id),
+  unfinished: files.filter((f) => /\.html?$/i.test(f.path) && PLACEHOLDER.test(f.content.replace(/<(style|script|svg)\b[\s\S]*?<\/\1>/gi, '').replace(/<[^>]+>/g, ' '))).map((f) => f.path),
+  id: p.id, name: p.name, updated: p.updated, building: building.has(p.id), progress: progressOf(p.id), files,
   messages: all('SELECT id, role, content, created FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 100', p.id).reverse(),
   versions: all('SELECT id, label, created FROM versions WHERE project_id = ? ORDER BY id DESC', p.id),
 });
@@ -238,7 +255,7 @@ function checkSize(id) {
 
 // ---------- AI ----------
 const SYSTEM = `You are Verixo Dev AI, an expert software builder working on one project made of many files.
-Reply with a single JSON object: {"message": string, "files": [{"path": string, "content": string}], "delete": [string], "next": [{"path": string, "brief": string}]}
+Reply with a single JSON object: {"message": string, "files": [{"path": string, "content": string}], "delete": [string], "title": string, "next": [{"path": string, "brief": string}]}
 Rules:
 - "files" holds only files you create or change, each with its COMPLETE new content. Never abbreviate or leave placeholders.
 - Leave unrelated files alone. Use "delete" only when asked to or when a file is replaced.
@@ -246,6 +263,8 @@ Rules:
 - Every page must look professionally designed, never like unstyled HTML. Put the design in one shared stylesheet that you create and that every page links to: a deliberate colour palette and type scale, a header with real navigation, a strong opening section, well-spaced sections and cards, styled buttons and forms, hover and focus states, and a footer.
 - Design for phones first, then wider screens. Navigation, forms and text must work at 360px wide without sideways scrolling.
 - Write full, specific copy for each page. Mark facts you do not know, such as a phone number, clearly as placeholders. Do not invent customer reviews, statistics or certifications.
+- For contact, enquiry, quote or booking forms, use <form data-verixo-form> with a label and a name attribute on every field, a submit button, and no action, method or script of your own. Verixo sends each message to the site owner's inbox once the site is published, so include such a form on contact pages and never say that a page cannot accept enquiries. Do not ask for passwords or payment card details.
+- "title" is a short name for the project, 2 to 4 words, such as "Rosewood Bakery".
 - Only link to files that exist or that you create in this reply. Do not link to image files; use CSS, inline SVG or gradients.
 - "message" is a short plain-language summary of what you did, what does not work yet, and the best next step.
 - When several new pages are needed, work in two passes so the person sees something quickly. In "files", return only the shared stylesheet, any shared script, and the home page, all finished. List each remaining new page in "next" (at most 8) with a specific brief of its sections and content. Those pages are written straight afterwards using your home page and stylesheet as the pattern, so make the stylesheet cover what they need, such as forms, card grids and page headings. Link to them already, and write "message" as if they are finished.
@@ -264,7 +283,8 @@ function takeCredit(userId) {
   const day = today();
   return () => run('UPDATE usage SET n = MAX(0, n - 1) WHERE day = ? AND user_id = ?', day, userId);
 }
-const SCHEMA = { name: 'build', strict: true, schema: { type: 'object', additionalProperties: false, required: ['message', 'files', 'delete', 'next'], properties: {
+const SCHEMA = { name: 'build', strict: true, schema: { type: 'object', additionalProperties: false, required: ['message', 'files', 'delete', 'title', 'next'], properties: {
+  title: { type: 'string' },
   next: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['path', 'brief'], properties: { path: { type: 'string' }, brief: { type: 'string' } } } },
   message: { type: 'string' }, delete: { type: 'array', items: { type: 'string' } },
   files: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
@@ -328,7 +348,7 @@ async function callAI(messages, onFile = () => {}) {
   const list = (v) => (Array.isArray(v) ? v : []);
   const files = list(out.files).map((f) => ({ path: cleanPath(f && f.path), content: f.content }));
   if (files.some((f) => typeof f.content !== 'string')) throw new Fail(502, 'The AI sent an unreadable answer. Please try again.');
-  return { files, remove: list(out.delete).map(cleanPath), message: String(out.message || 'Done.').slice(0, 8000), raw,
+  return { files, title: String(out.title || '').trim().slice(0, 60), remove: list(out.delete).map(cleanPath), message: String(out.message || 'Done.').slice(0, 8000), raw,
     next: list(out.next).slice(0, 8).map((n) => ({ path: cleanPath(n && n.path), brief: String(n.brief || '').slice(0, 3000) })) };
 }
 // Finds pages without any design and links to files that do not exist.
@@ -384,6 +404,7 @@ async function runBuild(p, prompt, job) {
   const out = await callAI(talk, seen);
   const made = new Set(out.files.map((f) => f.path));
   save(out.files, out.remove.filter((f) => !made.has(f)));
+  if (out.title && out.files.length) run('UPDATE projects SET name = ?, auto = 0 WHERE id = ? AND auto = 1', out.title, p.id);
   let message = out.message;
 
   const next = out.next.filter((n, i, l) => !made.has(n.path) && l.findIndex((x) => x.path === n.path) === i);
@@ -444,7 +465,7 @@ function zip(files) {
 
 // ---------- routes ----------
 const routes = {
-  'GET health': () => ({ ok: true, version: '1.2', model: MODEL, ai: !!process.env.OPENAI_API_KEY }),
+  'GET health': () => ({ ok: true, version: '1.3', model: MODEL, ai: !!process.env.OPENAI_API_KEY }),
   'POST signup': async ({ req, res, body }) => {
     throttle(req);
     const code = process.env.VERIXO_INVITE_CODE;
@@ -475,20 +496,22 @@ const routes = {
   },
   'GET me': ({ user }) => profile(user()),
   'GET projects': ({ user }) => all(`SELECT p.id, p.name, p.updated, (SELECT COUNT(*) FROM files f WHERE f.project_id = p.id) files,
-    (SELECT COUNT(*) FROM messages m WHERE m.project_id = p.id AND m.role = 'assistant') builds FROM projects p WHERE user_id = ? ORDER BY updated DESC`, user().id),
+    (SELECT COUNT(*) FROM messages m WHERE m.project_id = p.id AND m.role = 'assistant') builds, (SELECT slug FROM sites s WHERE s.project_id = p.id) slug,
+    (SELECT COUNT(*) FROM enquiries e WHERE e.project_id = p.id AND e.seen = 0) unread FROM projects p WHERE user_id = ? ORDER BY updated DESC`, user().id).map((p) => ({ ...p, url: p.slug ? siteUrl(p.slug) : null })),
   'POST projects': ({ user, body }) => {
     const u = user(), id = crypto.randomUUID(), now = Date.now();
     if (get('SELECT COUNT(*) n FROM projects WHERE user_id = ?', u.id).n >= 100) throw new Fail(403, 'You have reached 100 projects.');
-    run('INSERT INTO projects VALUES(?,?,?,?,?)', id, u.id, text(body.name, 80, 'Project name'), now, now);
+    const auto = body.name === undefined;
+    run('INSERT INTO projects(id, user_id, name, created, updated, auto) VALUES(?,?,?,?,?,?)', id, u.id, auto ? 'New project' : text(body.name, 80, 'Project name'), now, now, auto ? 1 : 0);
     return view(ownProject(u, id));
   },
   'GET projects/:id': ({ project }) => view(project()),
   'PATCH projects/:id': ({ project, body }) => {
     const p = project();
-    run('UPDATE projects SET name = ?, updated = ? WHERE id = ?', text(body.name, 80, 'Project name'), Date.now(), p.id);
+    run('UPDATE projects SET name = ?, auto = 0 WHERE id = ?', text(body.name, 80, 'Project name'), p.id);
     return view(project());
   },
-  'DELETE projects/:id': ({ project }) => { const p = project(); idle(p); run('DELETE FROM projects WHERE id = ?', p.id); return { ok: true }; },
+  'DELETE projects/:id': ({ project }) => { const p = project(); idle(p); run('DELETE FROM projects WHERE id = ?', p.id); live.clear(); return { ok: true }; },
   'PUT projects/:id/file': ({ project, body }) => {
     const p = project(), name = cleanPath(body.path); idle(p);
     tx(() => { saveVersion(p.id, 'Before editing ' + name); putFile(p.id, name, body.content); checkSize(p.id); touch(p.id); });
@@ -511,6 +534,30 @@ const routes = {
     });
     return view(project());
   },
+  // Caddy asks this before it gets a certificate, so only real sites get one.
+  'GET tls-check': ({ query }) => {
+    const host = String(query.get('domain') || '').toLowerCase();
+    if (host !== DOMAIN && host !== 'www.' + DOMAIN && !findSite(slugOf(host))) throw new Fail(404, 'Not found.');
+    return { ok: true };
+  },
+  'POST projects/:id/publish': ({ project, body }) => {
+    const p = project(); idle(p);
+    const slug = String(body.slug || '').trim().toLowerCase();
+    if (!/^[a-z0-9](?:[a-z0-9-]{1,38})[a-z0-9]$/.test(slug) || slug.includes('--')) throw new Fail(400, 'Use 3 to 40 letters, numbers and single hyphens for the address.');
+    if (RESERVED.test(slug)) throw new Fail(400, 'That address is reserved. Please choose another.');
+    const files = filesOf(p.id);
+    if (!files.some((f) => /\.html?$/i.test(f.path))) throw new Fail(400, 'Build a page before you publish.');
+    const taken = get('SELECT project_id FROM sites WHERE slug = ?', slug);
+    if (taken && taken.project_id !== p.id) throw new Fail(409, 'That address is already taken. Please choose another.');
+    run('INSERT INTO sites VALUES(?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET slug = excluded.slug, files = excluded.files, published = excluded.published', p.id, slug, JSON.stringify(files), Date.now());
+    live.clear();
+    return view(project());
+  },
+  'DELETE projects/:id/publish': ({ project }) => { run('DELETE FROM sites WHERE project_id = ?', project().id); live.clear(); return view(project()); },
+  'GET projects/:id/enquiries': ({ project }) => all('SELECT id, fields, page, created, seen FROM enquiries WHERE project_id = ? ORDER BY id DESC LIMIT 200', project().id)
+    .map((e) => ({ ...e, fields: JSON.parse(e.fields) })),
+  'POST projects/:id/seen': ({ project }) => { run('UPDATE enquiries SET seen = 1 WHERE project_id = ?', project().id); return view(project()); },
+  'DELETE projects/:id/enquiries': ({ project, body }) => { run('DELETE FROM enquiries WHERE project_id = ? AND id = ?', project().id, Number(body.id) || 0); return view(project()); },
   'GET projects/:id/zip': ({ res, project }) => {
     const p = project(), data = zip(filesOf(p.id));
     res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': data.length,
@@ -542,7 +589,71 @@ const routes = {
 };
 function idle(p) { if (building.has(p.id)) throw new Fail(409, 'Verixo is still building this project. Please wait.'); }
 
+// ---------- published sites ----------
+const RESERVED = /^(?:www|api|app|admin|mail|email|smtp|imap|pop|ftp|ns\d*|dns|login|signin|account|accounts|auth|secure|security|support|help|billing|pay|payments|status|blog|docs|dev|test|staging|cdn|static|assets|dashboard|internal|root|verixo.*)$/;
+const TYPES = { html: 'text/html', htm: 'text/html', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript', json: 'application/json', svg: 'image/svg+xml', txt: 'text/plain', xml: 'application/xml', md: 'text/plain', csv: 'text/csv', webmanifest: 'application/manifest+json' };
+const live = new Map();
+const slugOf = (host) => (host.endsWith('.' + DOMAIN) ? host.slice(0, -DOMAIN.length - 1) : '');
+function findSite(slug) {
+  if (!slug || slug === 'www') return null;
+  if (live.has(slug)) return live.get(slug);
+  const row = get('SELECT project_id, files FROM sites WHERE slug = ?', slug);
+  if (!row) return null;
+  const site = { id: row.project_id, files: new Map(JSON.parse(row.files).map((f) => [f.path, f.content])) };
+  if (live.size > 100) live.clear();
+  live.set(slug, site);
+  return site;
+}
+const FORM_SCRIPT = `<script>addEventListener('submit',function(e){var f=e.target;if(!f.matches||!f.matches('form[data-verixo-form]'))return;e.preventDefault();var b=f.querySelector('[type=submit],button:not([type])'),o=f.querySelector('[data-verixo-status]'),d={};if(!o){o=document.createElement('p');o.setAttribute('data-verixo-status','');o.setAttribute('role','status');f.append(o)}new FormData(f).forEach(function(v,k){if(typeof v==='string')d[k]=d[k]?d[k]+', '+v:v});if(b)b.disabled=true;o.textContent='Sending…';fetch('/_verixo/form',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fields:d,page:location.pathname})}).then(function(r){return r.json().then(function(j){if(!r.ok)throw Error(j.error);o.textContent='Thank you. Your message has been sent.';f.reset()})}).catch(function(x){o.textContent=x&&x.message&&!/fetch|JSON/i.test(x.message)?x.message:'Your message could not be sent. Please try again.'}).finally(function(){if(b)b.disabled=false})})</script>`;
+const formHits = new Map();
+setInterval(() => formHits.clear(), 10 * 60000).unref();
+async function serveSite(req, res, slug) {
+  const reply = (status, type, content, extra = {}) => {
+    res.writeHead(status, { 'Content-Type': type + '; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'Cache-Control': 'no-cache', ...extra });
+    res.end(req.method === 'HEAD' ? undefined : content);
+  };
+  const note = (title, words) => `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><body style="font:18px/1.6 system-ui;max-width:32rem;margin:20vh auto;padding:0 24px"><h1>${title}</h1><p>${words}</p>`;
+  const site = findSite(slug);
+  if (!site) return reply(404, 'text/html', note('Nothing here yet', 'No site is published at this address.'));
+  let path_;
+  try { path_ = decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, ''); } catch { return reply(400, 'text/plain', 'Bad request'); }
+  if (path_ === '_verixo/form') {
+    const json = (status, data) => reply(status, 'application/json', JSON.stringify(data), { 'Cache-Control': 'no-store' });
+    try {
+      if (req.method !== 'POST' || !/^application\/json/.test(req.headers['content-type'] || '')) throw new Fail(405, 'Not allowed.');
+      if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') throw new Fail(403, 'Not allowed.');
+      const key = slug + ' ' + ipOf(req), hits = (formHits.get(key) || 0) + 1;
+      formHits.set(key, hits);
+      if (hits > 5) throw new Fail(429, 'Too many messages. Please try again in 10 minutes.');
+      const body = await readBody(req);
+      const fields = Object.entries(body.fields && typeof body.fields === 'object' ? body.fields : {})
+        .filter(([, v]) => typeof v === 'string' && v.trim()).slice(0, 30).map(([k, v]) => [k.slice(0, 80), v.trim().slice(0, 5000)]);
+      if (!fields.length) throw new Fail(400, 'Please fill in the form first.');
+      if (get('SELECT COUNT(*) n FROM enquiries WHERE project_id = ? AND created > ?', site.id, Date.now() - 864e5).n >= 200) throw new Fail(429, 'This site cannot take more messages today.');
+      run('INSERT INTO enquiries(project_id, fields, page, created) VALUES(?,?,?,?)', site.id, JSON.stringify(fields), String(body.page || '').slice(0, 200), Date.now());
+      return json(200, { ok: true });
+    } catch (e) {
+      if (!(e instanceof Fail)) console.error(e);
+      return json(e.status || 500, { error: e instanceof Fail ? e.message : 'Your message could not be sent. Please try again.' });
+    }
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') return reply(405, 'text/plain', 'Not allowed');
+  const names = [...site.files.keys()];
+  const base = path_.replace(/\/+$/, '');
+  let hit = [path_, base && base + '.html', base ? base + '/index.html' : 'index.html'].find((n) => n && site.files.has(n));
+  if (!hit && !base) hit = names.find((n) => /\.html?$/i.test(n));
+  const status = hit ? 200 : 404;
+  if (!hit && site.files.has('404.html')) hit = '404.html';
+  if (!hit) return reply(404, 'text/html', note('Page not found', '<a href="/">Go to the home page</a>'));
+  let content = site.files.get(hit);
+  const type = TYPES[hit.split('.').pop().toLowerCase()] || 'text/plain';
+  if (type === 'text/html' && /data-verixo-form/.test(content)) content = /<\/body>/i.test(content) ? content.replace(/<\/body>(?![\s\S]*<\/body>)/i, () => FORM_SCRIPT + '</body>') : content + FORM_SCRIPT;
+  reply(status, type, content);
+}
+
 const server = http.createServer(async (req, res) => {
+  const host = String(req.headers.host || '').toLowerCase().split(':')[0];
+  if (slugOf(host) && slugOf(host) !== 'www') return serveSite(req, res, slugOf(host)).catch((e) => { console.error(e); if (!res.headersSent) res.writeHead(500); res.end(); });
   const send = (status, data) => {
     if (res.headersSent) return;
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
@@ -564,7 +675,7 @@ const server = http.createServer(async (req, res) => {
     }
     let u;
     const user = () => (u = u || currentUser(req));
-    const out = await routes[key]({ req, res, body, user, project: () => ownProject(user(), id) });
+    const out = await routes[key]({ req, res, body, user, query: new URLSearchParams(req.url.split('?')[1] || ''), project: () => ownProject(user(), id) });
     if (out !== undefined) send(200, out);
   } catch (e) {
     if (!(e instanceof Fail)) console.error(e);
@@ -646,41 +757,102 @@ function Auth({ onDone }) {
 
 function Projects({ me, onOpen, onFail }) {
   const [list, setList] = useState(null)
-  const [name, setName] = useState('')
+  const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
+  const box = useRef(null)
   useEffect(() => { api('GET', 'projects').then(setList).catch((e) => { setList([]); onFail(e) }) }, [])
-  const create = async (e) => {
+  const start = async (e) => {
     e.preventDefault()
     setBusy(true)
-    try { onOpen((await api('POST', 'projects', { name })).id) } catch (err) { onFail(err); setBusy(false) }
+    try {
+      const { id } = await api('POST', 'projects')
+      try { await api('POST', `projects/${id}/build`, { prompt: text }) }
+      catch (err) { api('DELETE', 'projects/' + id).catch(() => {}); throw err }
+      onOpen(id)
+    } catch (err) { onFail(err); setBusy(false) }
+  }
+  const rename = async (p) => {
+    const name = window.prompt('Project name', p.name)
+    if (!name || !name.trim() || name.trim() === p.name) return
+    try { const n = await api('PATCH', 'projects/' + p.id, { name }); setList((l) => l.map((x) => (x.id === p.id ? { ...x, name: n.name } : x))) } catch (err) { onFail(err) }
   }
   const remove = async (p) => {
-    if (!window.confirm(`Delete "${p.name}" and all its files? This cannot be undone.`)) return
+    if (!window.confirm(`Delete "${p.name}"${p.slug ? ', its live website and its enquiries' : ' and all its files'}? This cannot be undone.`)) return
     try { await api('DELETE', 'projects/' + p.id); setList((l) => l.filter((x) => x.id !== p.id)) } catch (err) { onFail(err) }
   }
+  if (!list) return <main className="home"><p className="muted">Loading…</p></main>
   return (
     <main className="home">
-      <h1>Your projects</h1>
-      <p className="muted">{Math.max(0, me.limit - me.used)} of {me.limit} AI builds left today</p>
-      <form className="new" onSubmit={create}>
-        <input aria-label="New project name" placeholder="New project name" value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required />
-        <button className="primary" disabled={busy}>Create project</button>
-      </form>
-      {list === null && <p className="muted">Loading…</p>}
-      {list && !list.length && <p className="empty">No projects yet. Name your first one above.</p>}
-      <ul className="cards">
-        {(list || []).map((p) => (
-          <li key={p.id}>
-            <button className="card" onClick={() => onOpen(p.id)}>
+      {list.length > 0 && <>
+        <div className="top"><h1>Your projects</h1><button onClick={() => { box.current.scrollIntoView({ behavior: 'smooth', block: 'center' }); box.current.focus({ preventScroll: true }) }}>New project</button></div>
+        <ul className="cards">
+          {list.map((p) => (
+            <li key={p.id}>
               <strong>{p.name}</strong>
-              <span>{plural(p.files, 'file')} · {plural(p.builds, 'request')}</span>
-              <span>Updated {when(p.updated)}</span>
-            </button>
-            <button className="link danger" onClick={() => remove(p)} aria-label={'Delete ' + p.name}>Delete</button>
-          </li>
-        ))}
-      </ul>
+              <span>{plural(p.files, 'file')} · Updated {when(p.updated)}</span>
+              {p.url && <a href={p.url} target="_blank" rel="noreferrer">{p.url.replace('https://', '')}</a>}
+              <div className="row">
+                <button className="primary" onClick={() => onOpen(p.id)}>Open{p.unread > 0 ? ` · ${p.unread} new` : ''}</button>
+                <button onClick={() => rename(p)} aria-label={'Rename ' + p.name}>Rename</button>
+                <button className="link danger" onClick={() => remove(p)} aria-label={'Delete ' + p.name}>Delete</button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      </>}
+      <form className="panel start" onSubmit={start}>
+        <label><span className="ask-title">{list.length ? 'Start a new project' : 'What do you want to build?'}</span>
+          <textarea ref={box} rows={4} maxLength={8000} required value={text} onChange={(e) => setText(e.target.value)} placeholder="For example: a website for a bakery in Leeds, with a menu, opening hours and a contact form" /></label>
+        <button className="primary" disabled={busy || !text.trim()}>{busy ? 'Starting…' : 'Create and build'}</button>
+        <small>{list.length > 0 && 'To change something you already have, open it above. '}{Math.max(0, me.limit - me.used)} of {me.limit} AI builds left today.</small>
+      </form>
     </main>
+  )
+}
+
+function Publish({ project, busy, act, onFail }) {
+  const { site, domain, unread } = project
+  const [slug, setSlug] = useState(site ? site.slug : project.name.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, ''))
+  const [list, setList] = useState(null)
+  const [copied, setCopied] = useState(false)
+  const load = () => api('GET', `projects/${project.id}/enquiries`).then(setList).catch(onFail)
+  useEffect(() => { load().then(() => { if (unread) act('POST', 'seen') }) }, [])
+  const ready = project.files.some((f) => /\.html?$/i.test(f.path))
+  const publish = async (e) => {
+    e.preventDefault()
+    if (project.unfinished.length && !window.confirm(`These pages still seem to have placeholder or example details: ${project.unfinished.join(', ')}. Publish anyway?`)) return
+    if (site && slug !== site.slug && !window.confirm(`The old address, ${site.slug}.${domain}, will stop working. Change it?`)) return
+    act('POST', 'publish', { slug })
+  }
+  const copy = async () => { try { await navigator.clipboard.writeText(site.url); setCopied(true); setTimeout(() => setCopied(false), 2000) } catch { window.prompt('Copy this address', site.url) } }
+  const remove = async (id) => { if (window.confirm('Delete this enquiry? This cannot be undone.') && (await act('DELETE', 'enquiries', { id }))) load() }
+  return (
+    <div className="publish">
+      <form className="panel" onSubmit={publish}>
+        <h2>{site ? 'Your site is live' : 'Publish your site'}</h2>
+        {site ? <>
+          <a className="live" href={site.url} target="_blank" rel="noreferrer">{site.url.replace('https://', '')}</a>
+          <p className="muted">{site.changed ? 'You have changes that visitors cannot see yet.' : `Up to date. Published ${when(site.published)}.`}</p>
+          <div className="row"><a className="button" href={site.url} target="_blank" rel="noreferrer">Visit</a><button type="button" onClick={copy}>{copied ? 'Copied' : 'Copy link'}</button></div>
+        </> : <p className="muted">Anyone with the address will be able to see it. You can take it down at any time.</p>}
+        <label>Address<span className="address"><input value={slug} onChange={(e) => setSlug(e.target.value.toLowerCase())} autoCapitalize="none" autoCorrect="off" spellCheck={false} maxLength={40} required /><span>.{domain}</span></span></label>
+        {project.unfinished.length > 0 && <p className="warn">Check these pages for placeholder or example details: {project.unfinished.join(', ')}</p>}
+        <button className="primary" disabled={busy || !ready || (site && !site.changed && slug === site.slug)}>{!site ? 'Publish' : slug !== site.slug ? 'Change address' : 'Publish changes'}</button>
+        {!ready && <small>Build a page first.</small>}
+        {site && <button type="button" className="link danger" disabled={busy} onClick={() => window.confirm('Take this site offline? Your project and enquiries stay saved.') && act('DELETE', 'publish')}>Unpublish</button>}
+      </form>
+      <section>
+        <div className="top"><h2>Enquiries</h2><button onClick={load}>Refresh</button></div>
+        {list && !list.length && <p className="muted">Messages sent through your site's contact form appear here. If your site has no form, ask Verixo to add one, then publish.</p>}
+        <ul className="inbox">{(list || []).map((e) => (
+          <li key={e.id} className={e.seen ? '' : 'new'}>
+            <span className="muted">{when(e.created)} · {e.page}{e.seen ? '' : ' · New'}</span>
+            <dl>{e.fields.map(([k, v], i) => <div key={i}><dt>{k.replace(/[_-]+/g, ' ')}</dt><dd>{/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? <a href={'mailto:' + v}>{v}</a> : v}</dd></div>)}</dl>
+            <button className="link danger" onClick={() => remove(e.id)}>Delete</button>
+          </li>))}
+        </ul>
+      </section>
+    </div>
   )
 }
 
@@ -773,6 +945,7 @@ function Files({ project, busy, act }) {
           {project.files.map((f) => <option key={f.path}>{f.path}</option>)}
         </select>
         <button onClick={add} disabled={busy}>New</button>
+        {file && <a className="button" href={`/api/projects/${project.id}/zip`}>Download</a>}
         {file && <button disabled={busy} onClick={() => window.confirm(`Delete ${file.path}? You can bring it back from History.`) && act('DELETE', 'file', { path: file.path })}>Delete</button>}
         {file && <button className="primary" disabled={busy || !dirty} onClick={() => act('PUT', 'file', { path: file.path, content: draft })}>Save</button>}
       </div>
@@ -836,7 +1009,7 @@ function Workspace({ id, onBack, onMe, onFail }) {
       <div className="bar title">
         <button onClick={onBack}>Projects</button>
         <h1>{project.name}</h1>
-        {project.files.length > 0 && <a className="button" href={`/api/projects/${id}/zip`}>Download</a>}
+        <button className="primary" onClick={() => setTab('publish')}>{project.unread ? `${project.unread} new` : project.site ? (project.site.changed ? 'Update' : 'Live') : 'Publish'}</button>
       </div>
       <nav className="tabs">
         {tabs.map(([key, label]) => <button key={key} className={'t-' + key} aria-current={tab === key} onClick={() => setTab(key)}>{label}</button>)}
@@ -845,6 +1018,7 @@ function Workspace({ id, onBack, onMe, onFail }) {
       <section className="right">
         <div hidden={tab !== 'preview' && tab !== 'chat'}><Preview files={project.files} /></div>
         <div hidden={tab !== 'files'}><Files project={project} busy={busy} act={act} /></div>
+        {tab === 'publish' && <div><Publish project={project} busy={busy} act={act} onFail={onFail} /></div>}
         <div hidden={tab !== 'history'}><History project={project} busy={busy} act={act} /></div>
       </section>
     </main>
@@ -881,7 +1055,7 @@ export default function App() {
 VERIXO_FILE
 cat > "$REPO/src/preview.js" <<'VERIXO_FILE'
 // Turns a project's files into one page that can run inside the sandboxed preview.
-const LINKS = `<script>addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]');if(!a)return;var h=a.getAttribute('href');if(h[0]==='#'){e.preventDefault();var t=h.length>1&&document.getElementById(h.slice(1));t?t.scrollIntoView({behavior:'smooth'}):scrollTo(0,0);return}if(/^[a-z]+:|^\\/\\//i.test(h))return;e.preventDefault();parent.postMessage({verixo:'open',href:h},'*')})</script>`
+const LINKS = `<script>addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]');if(!a)return;var h=a.getAttribute('href');if(h[0]==='#'){e.preventDefault();var t=h.length>1&&document.getElementById(h.slice(1));t?t.scrollIntoView({behavior:'smooth'}):scrollTo(0,0);return}if(/^[a-z]+:|^\\/\\//i.test(h))return;e.preventDefault();parent.postMessage({verixo:'open',href:h},'*')});addEventListener('submit',function(e){var f=e.target;if(!f.matches('form[data-verixo-form]'))return;e.preventDefault();var o=f.querySelector('[data-verixo-status]');if(!o){o=document.createElement('p');o.setAttribute('data-verixo-status','');f.append(o)}o.textContent='This is a preview. Messages are sent once the site is published.'})</script>`
 
 export function resolvePath(from, href) {
   const clean = href.split(/[?#]/)[0]
@@ -966,12 +1140,31 @@ header { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 16px
 .who { margin-left: auto; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .home { width: 100%; max-width: 1000px; margin: 0 auto; padding: 28px 16px; overflow: auto; }
 .home h1 { font-size: 28px; }
-.new { display: flex; gap: 10px; margin: 20px 0 24px; }
-.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 14px; }
-.cards li { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
-.card { width: 100%; display: grid; gap: 2px; text-align: left; background: none; border: 0; padding: 16px 16px 4px; white-space: normal; }
-.card strong { font-size: 18px; overflow-wrap: anywhere; }
-.card span { color: var(--muted); font-size: 14px; }
+.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.button { display: inline-flex; align-items: center; }
+a { color: var(--cyan); }
+a.button { color: var(--text); }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 14px; margin-bottom: 28px; }
+.cards li { display: grid; gap: 6px; align-content: start; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; overflow-wrap: anywhere; }
+.cards strong { font-size: 18px; line-height: 1.35; }
+.cards span { color: var(--muted); font-size: 14px; }
+.cards .row { margin-top: 8px; }
+.start textarea { resize: vertical; font-weight: 400; }
+.start small { margin: 0; }
+.ask-title { font-size: 22px; margin-bottom: 6px; }
+.publish { display: grid; gap: 28px; max-width: 640px; padding: 16px; }
+.live { font-size: 19px; font-weight: 600; overflow-wrap: anywhere; }
+.address { display: flex; align-items: center; gap: 6px; font-weight: 400; color: var(--muted); }
+.address input { flex: 1; }
+.warn { color: var(--gold); }
+.inbox { display: grid; gap: 12px; }
+.inbox li { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px 4px; }
+.inbox .new { border-color: var(--gold); }
+dl, dd { margin: 0; }
+dl { display: grid; gap: 8px; margin: 10px 0 4px; }
+dt { color: var(--muted); font-size: 14px; text-transform: capitalize; }
+dd { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .work { flex: 1; min-height: 0; display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr); }
 .bar { display: flex; gap: 8px; align-items: center; padding: 8px; }
@@ -1012,6 +1205,9 @@ header { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 16px
   .tabs button { flex: none; padding: 8px 20px; }
   .show-chat .tabs .t-preview { color: var(--text); border-color: var(--gold); }
 }
+
+.files .bar { flex-wrap: wrap; }
+.files .bar select { flex: 1 1 160px; }
 VERIXO_FILE
 OUT=$(mktemp -d)
 cd "$REPO"
@@ -1024,7 +1220,20 @@ say "Starting the new backend"
 cp "$REPO/server/index.js" "$BACK/server.js"
 node --check "$BACK/server.js"
 restart
-healthy '"version":"1.2"'
+healthy '"version":"1.3"'
+
+if ! grep -qF "*.$DOMAIN" "$CADDY"; then
+  say "Setting up addresses for published sites"
+  if grep -vE '^[[:space:]]*(#|$)' "$CADDY" | head -1 | grep -qE '^[[:space:]]*\{'; then echo "The web server already has special settings that I do not want to overwrite."; false; fi
+  { printf '{\n\ton_demand_tls {\n\t\task http://127.0.0.1:3000/api/tls-check\n\t}\n}\n\n'
+    sed -E "s/^($DOMAIN[^{]*\{)[[:space:]]*$/\1\n\theader X-Frame-Options DENY/" "$CADDY"
+    printf '\n*.%s {\n\ttls {\n\t\ton_demand\n\t}\n\treverse_proxy 127.0.0.1:3000\n}\n' "$DOMAIN"; } > "$OUT/Caddyfile"
+  caddy validate --adapter caddyfile --config "$OUT/Caddyfile" >"$OUT/caddy.log" 2>&1 || { tail -5 "$OUT/caddy.log"; false; }
+  cat "$OUT/Caddyfile" > "$CADDY"
+  systemctl reload caddy
+  sleep 2
+  curl -fsS -o /dev/null -m 15 --retry 4 --retry-all-errors --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/"
+fi
 
 say "Publishing the new screens"
 chmod -R a+rX "$OUT/dist"
@@ -1032,7 +1241,8 @@ rm -rf "$WEB"; cp -a "$OUT/dist" "$WEB"; rm -rf "$OUT"
 trap - ERR
 echo "$B" > "$SAFE/latest"
 
-say "DONE. Verixo 1.2 is live."
+say "DONE. Verixo 1.3 is live."
 CODE=$(grep '^VERIXO_INVITE_CODE=' "$BACK/.env" | cut -d= -f2 || true)
 if [ -n "$CODE" ]; then echo "Sign-ups are open with this invite code (keep it private):  $CODE"; else echo "Sign-ups are closed."; fi
 curl -fsS http://127.0.0.1:3000/api/health | grep -q '"ai":true' || echo "The AI key is not set yet. Run:  bash $REPO/verixo-step1.sh key"
+if ! getent hosts "check-$RANDOM.$DOMAIN" >/dev/null; then echo; echo "One step left before you can publish: add the * record for $DOMAIN in Cloudflare."; fi
