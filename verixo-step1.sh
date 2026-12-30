@@ -155,6 +155,7 @@ loadEnv(path.join(__dirname, '.env'));
 
 const num = (v, d) => (Number(v) > 0 ? Number(v) : d);
 const PORT = num(process.env.PORT, 3000);
+const VERSION = '1.6';
 const DATA = process.env.VERIXO_DATA || path.join(os.homedir(), 'verixo-data');
 const MODEL = process.env.VERIXO_MODEL || 'gpt-6-luna';
 const AI_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
@@ -203,6 +204,14 @@ CREATE TABLE IF NOT EXISTS app_resets(token TEXT PRIMARY KEY, user_id TEXT NOT N
 CREATE TABLE IF NOT EXISTS app_records(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, collection TEXT NOT NULL, owner TEXT, data TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS app_records_list ON app_records(project_id, collection, created);
 CREATE INDEX IF NOT EXISTS app_sessions_user ON app_sessions(user_id);
+`);
+db.exec(`
+CREATE TABLE IF NOT EXISTS app_log(id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, at INTEGER NOT NULL, actor TEXT, role TEXT, action TEXT NOT NULL, area TEXT NOT NULL, target TEXT, detail TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS app_log_project ON app_log(project_id, id);
+CREATE TRIGGER IF NOT EXISTS app_log_fixed BEFORE UPDATE ON app_log BEGIN SELECT RAISE(ABORT, 'The activity log cannot be changed'); END;
+CREATE TABLE IF NOT EXISTS app_files(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, owner TEXT, record TEXT, name TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS app_files_project ON app_files(project_id, owner);
+CREATE TABLE IF NOT EXISTS app_twostep(user_id TEXT PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE, secret TEXT NOT NULL, active INTEGER NOT NULL, last_step INTEGER NOT NULL, recovery TEXT NOT NULL);
 `);
 const hasColumn = (table, name) => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === name);
 if (!hasColumn('users', 'stripe_customer')) db.exec('ALTER TABLE users ADD COLUMN stripe_customer TEXT');
@@ -439,8 +448,11 @@ verixo.json example:
   "read":["owner","field:carer","admin"],"create":["family"],"update":["owner","field:carer","admin"],"delete":["admin"],"unique":[["carer","date"]]}}}
 - "signup.roles" are the roles people may choose when they sign up; the first is the default. Never put a manager role there. Use [] when accounts must not be open to everyone. Managers can change people's roles. The site owner makes the first manager in Verixo, under Data.
 - If a role needs approval, such as a carer who must be checked first, let people sign up with a role like "applicant" that can do very little, and let a manager change it.
-- Field types: text, longtext, number (min, max), boolean, date, datetime, time, email, phone, url, choice (options), list (of text), user (a member id), users (several member ids), ref (with "to": another collection, stores its record id). Options: required, default, label, read, write.
+- Field types: text, longtext, number (min, max), boolean, date, datetime, time, email, phone, url, choice (options), list (of text), user (a member id), users (several member ids), ref (with "to": another collection, stores its record id), file (a PDF or photo up to 10 MB; optional "accept": ["pdf","image"]). Options: required, default, label, read, write.
 - Rules are lists of who is allowed: a role, "members" (anyone signed in), "owner" (who created the record), "field:NAME" (the member stored in that user or users field), "public" (anyone, only for read and create), "nobody". Every collection needs read, create, update and delete. Give the least access that works, and never make personal details public. "unique" stops duplicates such as double bookings.
+- A file field reads as null or {id,name,size,type,url}. Put <input type="file" accept="application/pdf,image/jpeg,image/png,image/webp"> in a form and pass the chosen File as the field's value to create or update: it is uploaded automatically. Only people who can read the record and field can open the file. Show it with a button that calls verixo.openFile(record.certificate). Uploading needs sign-in. Give certificates and identity documents a strict "read" rule on the field, normally only the person and the staff who check them. Never let the public read them.
+- "security":{"twoStep":["admin","coordinator"]} lists the roles that must use two-step sign-in with an authenticator app. Managers must by default. Add every role that sees other people's private details. Verixo shows the code and setup screens itself. Give signed-in members a "Sign-in security" button that calls verixo.security().
+- The server writes an activity log by itself: accounts created, sign-ins, role changes, and every record created, changed or deleted and file opened. Nobody can edit it. Never build your own log collection. Managers read it with verixo.activity({limit:50,before:lastId}), which gives {items:[{id,at,name,role,action,area,target,detail}]}.
 - Every record also has id, owner, ownerName, created and updated. Never define these. Times are milliseconds.
 In every page that uses the backend, load <script src="/_verixo/sdk.js"></script> before your own script. Functions return promises and reject with an Error whose message can be shown to the person:
 verixo.signUp({name,email,password,role}), verixo.signIn({email,password}), verixo.signOut(), verixo.me() (null, or {id,name,email,role}), verixo.forgotPassword(email), verixo.members(), verixo.setRole(memberId, role)
@@ -451,7 +463,7 @@ verixo.go("dashboard.html?id=5") moves to another page and verixo.params().get("
 - Browser storage such as localStorage is not available in Preview. Avoid it, or wrap it in try and catch.
 - Build the whole experience: sign up, sign in, sign out, forgotten password, a page for each role, creating, editing and deleting with confirmation, search or filters for long lists, and clear loading, empty and error states. Send people to sign in when verixo.me() is null. Hiding a button is not security, so the rules in verixo.json must enforce every limit.
 - Put verixo.json in the first pass with every collection that the remaining pages need. Keep existing fields when changing it, because live records use them.
-- The backend cannot yet store uploaded files, take card payments, send custom emails, run scheduled jobs or call other services. Say so plainly in "message" if the request needs them. If an app will hold health, child, safeguarding or financial details, say in "message" that it needs a security review and legal advice before real use.`;
+- The backend cannot yet take card payments, send custom emails, run scheduled jobs or call other services. Say so plainly in "message" if the request needs them. If an app will hold health, child, safeguarding or financial details, say in "message" that it needs a security review and legal advice before real use.`;
 
 const building = new Map();
 const progressOf = (id) => { const b = building.get(id); return b ? { stage: b.stage, task: b.task, stopping: !!b.stop, seconds: Math.round((Date.now() - b.started) / 1000), files: [...b.files].map(([path, done]) => ({ path, done })) } : null; };
@@ -472,7 +484,7 @@ const PLAN_SCHEMA = { name: 'plan', strict: true, schema: { type: 'object', addi
   tasks: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['title', 'detail'], properties: { title: { type: 'string' }, detail: { type: 'string' } } } },
 } } };
 const PLANNER = `You are the planner for Verixo Dev AI. Turn a goal into a short ordered list of build tasks for one project.
-Verixo builds websites and full web applications from HTML, CSS and JavaScript files with a built-in backend: accounts, sign-in, roles, and a shared database with rules about who can read, create, change and delete each kind of record. It publishes them and delivers contact form messages to the owner. Verixo cannot yet store uploaded files, take card payments, send custom emails, run scheduled jobs, call outside services or build native mobile apps.
+Verixo builds websites and full web applications from HTML, CSS and JavaScript files with a built-in backend: accounts, sign-in, roles, and a shared database with rules about who can read, create, change and delete each kind of record, private PDF and photo uploads, two-step sign-in for staff, and an activity log that the server writes. It publishes them and delivers contact form messages to the owner. Verixo cannot yet take card payments, send custom emails, run scheduled jobs, call outside services or build native mobile apps.
 Rules:
 - 2 to 15 tasks. Each is one build that produces something visible and working, in an order where later tasks rely on earlier ones.
 - If the project needs accounts or saved data, the first task defines verixo.json with all roles, collections and access rules for the whole project, together with the shared design, navigation, home page, sign up and sign in. Then build one complete workflow per task, such as requesting a booking and seeing your own bookings, or the manager's dashboard. In each "detail", name the role, the collections and the rules that matter.
@@ -570,7 +582,8 @@ function appProblems(map, changed) {
       if (/\bverixo\.\w/.test(code) && /\blocation\s*(?:\.href)?\s*=[^=]|\blocation\.(?:assign|replace)\(|\blocation\.search\b/.test(code)) found.push(`${file} uses location to move or read the address. Use verixo.go() and verixo.params().`);
       for (const m of code.matchAll(/verixo\.data\(\s*["'`]([\w-]+)["'`]\s*\)/g)) if (!manifest || !Object.hasOwn(manifest.collections, m[1])) found.push(`${file} uses the collection ${m[1]}, which verixo.json does not define.`);
     }
-    if (html && scripts.some((x) => /\bverixo\.\w/.test(x.code)) && !/_verixo\/sdk\.js/.test(body)) found.push(`${file} uses verixo but does not load /_verixo/sdk.js.`);
+    const linked = html ? [...body.matchAll(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi)].map((m) => path.posix.join(m[1].startsWith('/') ? '' : path.posix.dirname(file), m[1].split(/[?#]/)[0]).replace(/^\/+/, '')).map((f) => map.get(f) || '') : [];
+    if (html && [...scripts.map((x) => x.code), ...linked].some((code) => /\bverixo\.\w/.test(code)) && !/_verixo\/sdk\.js/.test(body)) found.push(`${file} uses verixo but does not load /_verixo/sdk.js.`);
   }
   return found;
 }
@@ -671,7 +684,7 @@ async function runBuild(p, prompt, job) {
   for (let round = 0; round < 2 && bad.length; round++) {
     job.stage = 'fixing';
     try {
-      const files = now(), names = new Set([...changed, ...(files.has('verixo.json') ? ['verixo.json'] : [])]);
+      const files = now(), names = new Set([...changed, ...[...files.keys()].filter((f) => bad.some((b) => b.startsWith(f + ' '))), ...(files.has('verixo.json') ? ['verixo.json'] : [])]);
       const parts = [...names].filter((path) => files.has(path) && !hidden.includes(path)).map((path) => ({ path, content: files.get(path) }));
       const fix = await callAI([{ role: 'system', content: SYSTEM }, { role: 'user', content: `${head}The original request: ${prompt}\n\nFiles you just wrote (JSON):\n${JSON.stringify(parts)}\n\nAn automatic check found these problems in your work:\n- ${bad.join('\n- ')}\nFix all of them. Return only the files you add or change, each complete, with "next" empty.` }], seen);
       save(fix.files);
@@ -745,7 +758,7 @@ function zip(files) {
 
 // ---------- routes ----------
 const routes = {
-  'GET health': () => ({ ok: true, version: '1.5', email: mailReady(), payments: billing().ready, model: MODEL, ai: !!process.env.OPENAI_API_KEY }),
+  'GET health': () => ({ ok: true, version: VERSION, email: mailReady(), payments: billing().ready, model: MODEL, ai: !!process.env.OPENAI_API_KEY }),
   'POST signup': async ({ req, res, body }) => {
     throttle(req);
     const code = process.env.VERIXO_INVITE_CODE;
@@ -976,21 +989,48 @@ const routes = {
     if (!file) throw new Fail(404, 'This project has no app backend.');
     const { errors, manifest } = checkManifest(file.content);
     if (!manifest) return { errors, roles: [], collections: [], members: [] };
-    return { errors, roles: manifest.roles, managers: manifest.managers, members: appStore(p.id).users(),
+    return { errors, roles: manifest.roles, managers: manifest.managers, members: appStore(p.id).users().map((u) => ({ ...u, twoStep: twoStepOn(u.id) })),
       collections: Object.entries(manifest.collections).map(([name, c]) => ({ name, fields: Object.entries(c.fields).map(([key, f]) => ({ key, type: f.type })), count: get('SELECT COUNT(*) n FROM app_records WHERE project_id = ? AND collection = ?', p.id, name).n })) };
   },
   'GET projects/:id/records': ({ project, query }) => {
     const p = project(), c = String(query.get('collection') || '');
-    return all('SELECT r.*, u.name owner_name FROM app_records r LEFT JOIN app_users u ON u.id = r.owner WHERE r.project_id = ? AND r.collection = ? ORDER BY r.created DESC LIMIT 5000', p.id, c).map((r) => ({ id: r.id, owner: r.owner_name, created: r.created, updated: r.updated, data: JSON.parse(r.data) }));
+    return all('SELECT r.*, u.name owner_name FROM app_records r LEFT JOIN app_users u ON u.id = r.owner WHERE r.project_id = ? AND r.collection = ? ORDER BY r.created DESC LIMIT 5000', p.id, c).map((r) => ({ id: r.id, owner: r.owner_name, files: Object.fromEntries(all('SELECT id, name FROM app_files WHERE project_id = ? AND record = ?', p.id, r.id).map((f) => [f.id, f.name])), created: r.created, updated: r.updated, data: JSON.parse(r.data) }));
   },
-  'DELETE projects/:id/records': ({ project, body }) => { run('DELETE FROM app_records WHERE id = ? AND project_id = ?', String(body.id), project().id); return { ok: true }; },
+  'DELETE projects/:id/records': ({ project, body }) => {
+    const p = project(), r = get('SELECT * FROM app_records WHERE id = ? AND project_id = ?', String(body.id), p.id);
+    if (r) tx(() => {
+      for (const f of all('SELECT id FROM app_files WHERE project_id = ? AND record = ?', p.id, r.id)) dropFile(p.id, f.id);
+      run('DELETE FROM app_records WHERE id = ?', r.id);
+      logApp(p.id, 'owner', 'deleted', r.collection, r.id, '');
+    });
+    return { ok: true };
+  },
+  'GET projects/:id/activity': ({ project, query }) => { const p = project(); return { ...appStore(p.id).activity(100, Number(query.get('before')) || 0), intact: checkLog(p.id) }; },
+  'GET projects/:id/file': ({ res, project, query }) => {
+    const p = project(), f = get('SELECT * FROM app_files WHERE id = ? AND project_id = ?', String(query.get('id')), p.id);
+    if (!f) throw new Fail(404, 'File not found.');
+    logApp(p.id, 'owner', 'opened file', 'files', f.record, '');
+    sendFile(res, f);
+  },
+  'DELETE projects/:id/twostep': ({ project, body }) => {
+    const p = project(), u = get('SELECT id FROM app_users WHERE id = ? AND project_id = ?', String(body.id), p.id);
+    if (!u) throw new Fail(404, 'Member not found.');
+    tx(() => { run('DELETE FROM app_twostep WHERE user_id = ?', u.id); run('DELETE FROM app_sessions WHERE user_id = ?', u.id); logApp(p.id, 'owner', 'two-step reset', 'members', u.id, ''); });
+    return { ok: true };
+  },
   'PATCH projects/:id/member': ({ project, body }) => {
     const p = project(), { manifest } = checkManifest((filesOf(p.id).find((f) => f.path === 'verixo.json') || {}).content || '');
     if (!manifest || !manifest.roles.includes(body.role)) throw new Fail(400, 'Unknown role.');
-    run('UPDATE app_users SET role = ? WHERE id = ? AND project_id = ?', body.role, String(body.id), p.id);
+    const was = get('SELECT role FROM app_users WHERE id = ? AND project_id = ?', String(body.id), p.id);
+    if (!was) throw new Fail(404, 'Member not found.');
+    tx(() => { run('UPDATE app_users SET role = ? WHERE id = ?', body.role, String(body.id)); logApp(p.id, 'owner', 'role changed', 'members', String(body.id), `${was.role} to ${body.role}`); });
     return { ok: true };
   },
-  'DELETE projects/:id/member': ({ project, body }) => { run('DELETE FROM app_users WHERE id = ? AND project_id = ?', String(body.id), project().id); return { ok: true }; },
+  'DELETE projects/:id/member': ({ project, body }) => {
+    const p = project();
+    tx(() => { if (run('DELETE FROM app_users WHERE id = ? AND project_id = ?', String(body.id), p.id).changes) logApp(p.id, 'owner', 'removed', 'members', String(body.id), ''); });
+    return { ok: true };
+  },
   'POST projects/:id/plan-stop': ({ project }) => { const p = project(), job = building.get(p.id); if (job) job.stop = true; return view(project()); },
 };
 function idle(p) { if (building.has(p.id)) throw new Fail(409, 'Verixo is still building this project. Please wait.'); }
@@ -1015,6 +1055,82 @@ function findSite(slug) {
 const MAX_MEMBERS = 5000, MAX_RECORDS = 50000;
 const APP_COOKIE = SECURE ? '__Host-vxa' : 'vxa';
 const memberOf = (u) => u && { id: u.id, name: u.name, email: u.email, role: u.role, created: u.created };
+// The activity log. Each line carries a fingerprint of itself and the line before, so a later change shows up.
+const logHash = (prev, l) => sha(JSON.stringify([prev, l.project_id, l.at, l.actor, l.role, l.action, l.area, l.target, l.detail]));
+function logApp(projectId, user, action, area, target, detail) {
+  const last = get('SELECT hash FROM app_log WHERE project_id = ? ORDER BY id DESC LIMIT 1', projectId);
+  const l = { project_id: projectId, at: Date.now(), actor: user && user !== 'owner' ? user.id : null, role: user === 'owner' ? 'site owner' : user ? user.role : 'visitor', action, area, target: target || null, detail: String(detail || '').slice(0, 500) };
+  run('INSERT INTO app_log(project_id, at, actor, role, action, area, target, detail, hash) VALUES(?,?,?,?,?,?,?,?,?)', l.project_id, l.at, l.actor, l.role, l.action, l.area, l.target, l.detail, logHash(last ? last.hash : '', l));
+}
+function checkLog(projectId) {
+  let prev = '';
+  for (const l of db.prepare('SELECT * FROM app_log WHERE project_id = ? ORDER BY id').iterate(projectId)) { if (l.hash !== logHash(prev, l)) return false; prev = l.hash; }
+  return true;
+}
+// Uploaded files and two-step secrets are encrypted, so a copy of the database or files folder alone does not reveal them.
+const FILES = path.join(DATA, 'files');
+fs.mkdirSync(FILES, { recursive: true, mode: 0o700 });
+const APP_KEY = (() => { const f = path.join(DATA, 'app.key'); if (!fs.existsSync(f)) fs.writeFileSync(f, crypto.randomBytes(32), { mode: 0o600, flag: 'wx' }); return fs.readFileSync(f); })();
+const lock = (data) => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', APP_KEY, iv), out = Buffer.concat([c.update(data), c.final()]); return Buffer.concat([iv, c.getAuthTag(), out]); };
+const unlock = (b) => { const d = crypto.createDecipheriv('aes-256-gcm', APP_KEY, b.subarray(0, 12)); d.setAuthTag(b.subarray(12, 28)); return Buffer.concat([d.update(b.subarray(28)), d.final()]); };
+function dropFile(projectId, id) { if (run('DELETE FROM app_files WHERE id = ? AND project_id = ?', id, projectId).changes) setImmediate(() => { if (!get('SELECT 1 x FROM app_files WHERE id = ?', id)) fs.rm(path.join(FILES, id), { force: true }, () => {}); }); } // after the transaction, in case it was undone
+function sweepFiles() {
+  try {
+    for (const f of all('SELECT id, project_id FROM app_files WHERE record IS NULL AND created < ?', Date.now() - 864e5)) dropFile(f.project_id, f.id);
+    for (const f of fs.readdirSync(FILES)) if (!get('SELECT 1 x FROM app_files WHERE id = ?', f) && fs.statSync(path.join(FILES, f)).mtimeMs < Date.now() - 36e5) fs.unlinkSync(path.join(FILES, f));
+  } catch (e) { console.error('File clean-up failed:', e.message); }
+}
+setTimeout(sweepFiles, 8000).unref();
+setInterval(sweepFiles, 36e5).unref();
+function fileType(b) {
+  if (b.subarray(0, 5).toString('latin1') === '%PDF-') return 'application/pdf';
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  return '';
+}
+function sendFile(res, f) {
+  let data;
+  try { data = unlock(fs.readFileSync(path.join(FILES, f.id))); } catch (e) { console.error('File could not be read:', e.message); throw new Fail(404, 'This file could not be opened.'); }
+  res.writeHead(200, { 'Content-Type': f.type, 'Content-Length': data.length, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'; sandbox", 'Cross-Origin-Resource-Policy': 'same-origin', 'X-Frame-Options': 'DENY',
+    'Content-Disposition': `${f.type === 'application/pdf' ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(f.name).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16))}` });
+  res.end(data);
+}
+function readRaw(req, max) {
+  return new Promise((ok, no) => {
+    const parts = []; let size = 0;
+    req.on('data', (c) => { size += c.length; if (size > max) { no(new Fail(413, 'That file is too large. The limit is 10 MB.')); req.destroySoon ? req.destroySoon() : req.pause(); } else parts.push(c); });
+    req.on('end', () => ok(Buffer.concat(parts))); req.on('error', no);
+  });
+}
+// Two-step sign-in: standard 6-digit codes that change every 30 seconds.
+const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const base32 = (b) => { let bits = '', out = ''; for (const x of b) bits += x.toString(2).padStart(8, '0'); for (let i = 0; i < bits.length; i += 5) out += B32[parseInt(bits.slice(i, i + 5).padEnd(5, '0'), 2)]; return out; };
+function codeAt(secret, step) {
+  const n = Buffer.alloc(8); n.writeBigUInt64BE(BigInt(step));
+  const h = crypto.createHmac('sha1', secret).update(n).digest(), o = h[19] & 15;
+  return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, '0');
+}
+const twoStepOn = (id) => !!get('SELECT 1 x FROM app_twostep WHERE user_id = ? AND active = 1', id);
+const codeFails = new Map();
+setInterval(() => codeFails.clear(), 15 * 60000).unref();
+function useCode(userId, typed) {
+  if ((codeFails.get(userId) || 0) >= 10) throw new Fail(429, 'Too many wrong codes. Please wait 15 minutes and try again.');
+  const row = get('SELECT * FROM app_twostep WHERE user_id = ?', userId), code = String(typed || '').replace(/[\s-]/g, '').toLowerCase();
+  if (row && /^\d{6}$/.test(code)) {
+    const secret = unlock(Buffer.from(row.secret, 'base64')), now = Math.floor(Date.now() / 30000);
+    for (const step of [now, now - 1, now + 1]) if (step > row.last_step && crypto.timingSafeEqual(Buffer.from(codeAt(secret, step)), Buffer.from(code))) {
+      run('UPDATE app_twostep SET last_step = ? WHERE user_id = ?', step, userId); return true; // each code works once
+    }
+  } else if (row && row.active && /^[a-f0-9]{10}$/.test(code)) {
+    const left = JSON.parse(row.recovery), i = left.indexOf(sha(userId + code));
+    if (i >= 0) { left.splice(i, 1); run('UPDATE app_twostep SET recovery = ? WHERE user_id = ?', JSON.stringify(left), userId); return true; }
+  }
+  codeFails.set(userId, (codeFails.get(userId) || 0) + 1);
+  return false;
+}
+const tickets = new Map();
+setInterval(() => { for (const [k, t] of tickets) if (t.expires < Date.now()) tickets.delete(k); }, 60000).unref();
 function appStore(projectId) {
   const row = (r) => r && { id: r.id, owner: r.owner, created: r.created, updated: r.updated, data: JSON.parse(r.data) };
   const cache = new Map();
@@ -1038,6 +1154,12 @@ function appStore(projectId) {
       return row(get('SELECT * FROM app_records WHERE id = ?', id));
     },
     remove: (c, id) => run('DELETE FROM app_records WHERE id = ? AND project_id = ? AND collection = ?', id, projectId, c),
+    file: (id) => get('SELECT * FROM app_files WHERE id = ? AND project_id = ?', id, projectId),
+    attach: (id, record) => run('UPDATE app_files SET record = ? WHERE id = ? AND project_id = ?', record, id, projectId),
+    dropFile: (id) => dropFile(projectId, id),
+    log: (user, action, area, target, detail) => logApp(projectId, user, action, area, target, detail),
+    activity: (limit, before) => ({ items: all('SELECT l.*, u.name FROM app_log l LEFT JOIN app_users u ON u.id = l.actor WHERE l.project_id = ? AND l.id < ? ORDER BY l.id DESC LIMIT ?', projectId, before || Number.MAX_SAFE_INTEGER, limit)
+      .map((l) => ({ id: l.id, at: l.at, name: l.actor ? l.name || 'Former member' : l.role === 'visitor' ? 'Visitor' : 'Site owner', role: l.role, action: l.action, area: l.area, target: l.target, detail: l.detail })) }),
   };
 }
 const appHits = new Map();
@@ -1060,20 +1182,81 @@ async function appApi(req, site, parts) {
   const m = site.app;
   if (!m) throw new Fail(404, 'This site has no app backend.');
   let body = {};
+  const isUpload = req.method === 'POST' && parts.join('/') === 'files';
   if (req.method === 'GET') {
     const q = new URLSearchParams(req.url.split('?')[1] || '').get('q');
     if (q) { try { body = JSON.parse(q); } catch { throw new Fail(400, 'Invalid request.'); } if (!body || typeof body !== 'object') throw new Fail(400, 'Invalid request.'); }
   } else {
-    if (!/^application\/json/.test(req.headers['content-type'] || '')) throw new Fail(415, 'Invalid request.');
+    if (!(isUpload ? /^application\/octet-stream/ : /^application\/json/).test(req.headers['content-type'] || '')) throw new Fail(415, 'Invalid request.');
     if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') throw new Fail(403, 'Request blocked.');
     limitApp('write', site.slug, req, 300);
-    body = await readBody(req);
+    if (!isUpload) body = await readBody(req);
   }
   const t = appToken(req);
   const user = (t && memberOf(get('SELECT u.* FROM app_sessions s JOIN app_users u ON u.id = s.user_id WHERE s.token = ? AND s.expires > ? AND u.project_id = ?', sha(t), Date.now(), site.id))) || null;
   const pub = (u) => u && { id: u.id, name: u.name, email: u.email, role: u.role };
+  const mustHave = (r) => m.twoStep.includes(r);
+  // Staff who must use two-step sign-in can do nothing else until it is set up.
+  const ready = () => { if (user && mustHave(user.role) && !twoStepOn(user.id)) throw Object.assign(new Fail(403, 'Please set up two-step sign-in first.'), { code: 'two_step_setup' }); };
+  const signedIn = () => { if (!user) throw new Fail(401, 'Please sign in.'); return user; };
   switch (`${req.method} ${parts.join('/')}`) {
     case 'GET me': return { data: { user: pub(user) } };
+    case 'GET twostep': return { data: { user: pub(signedIn()), on: twoStepOn(user.id), required: mustHave(user.role) } };
+    case 'POST twostep-start': {
+      signedIn(); limitApp('twostep', site.slug, req, 30);
+      if (twoStepOn(user.id)) throw new Fail(409, 'Two-step sign-in is already on.');
+      if (!await checkPass(String(body.password || '').slice(0, 200), get('SELECT pass FROM app_users WHERE id = ?', user.id).pass)) throw new Fail(401, 'Wrong password.');
+      const secret = crypto.randomBytes(20), key = base32(secret), label = encodeURIComponent(`${site.slug}:${user.email}`);
+      run('INSERT OR REPLACE INTO app_twostep VALUES(?,?,0,0,?)', user.id, lock(secret).toString('base64'), '[]');
+      return { data: { key, link: `otpauth://totp/${label}?secret=${key}&issuer=${encodeURIComponent(site.slug)}` } };
+    }
+    case 'POST twostep-confirm': {
+      signedIn(); limitApp('twostep', site.slug, req, 30);
+      if (twoStepOn(user.id)) throw new Fail(409, 'Two-step sign-in is already on.');
+      if (!useCode(user.id, body.code)) throw new Fail(400, 'That code is not right. Check the newest code in your app.');
+      const codes = Array.from({ length: 8 }, () => crypto.randomBytes(5).toString('hex'));
+      tx(() => {
+        run('UPDATE app_twostep SET active = 1, recovery = ? WHERE user_id = ?', JSON.stringify(codes.map((c) => sha(user.id + c))), user.id);
+        run('DELETE FROM app_sessions WHERE user_id = ? AND token != ?', user.id, sha(t));
+        logApp(site.id, user, 'two-step turned on', 'members', user.id, '');
+      });
+      return { data: { recovery: codes.map((c) => c.slice(0, 5) + '-' + c.slice(5)) } };
+    }
+    case 'POST twostep-off': {
+      signedIn(); limitApp('twostep', site.slug, req, 30);
+      if (mustHave(user.role)) throw new Fail(403, 'Your role must keep two-step sign-in on.');
+      if (!twoStepOn(user.id) || !useCode(user.id, body.code)) throw new Fail(400, 'That code is not right.');
+      tx(() => { run('DELETE FROM app_twostep WHERE user_id = ?', user.id); logApp(site.id, user, 'two-step turned off', 'members', user.id, ''); });
+      return { data: { ok: true } };
+    }
+    case 'POST login-code': {
+      limitApp('code', site.slug, req, 30);
+      const k = sha(body.ticket), ticket = tickets.get(k);
+      if (!ticket || ticket.site !== site.id || ticket.expires < Date.now() || ticket.tries >= 5) { tickets.delete(k); throw Object.assign(new Fail(401, 'Please sign in again.'), { code: 'start_again' }); }
+      ticket.tries++;
+      if (!useCode(ticket.user, body.code)) throw new Fail(400, 'That code is not right. Check the newest code in your app.');
+      tickets.delete(k);
+      const u = get('SELECT * FROM app_users WHERE id = ? AND project_id = ?', ticket.user, site.id);
+      if (!u || u.pass !== ticket.pass) throw Object.assign(new Fail(401, 'Please sign in again.'), { code: 'start_again' });
+      logApp(site.id, u, 'signed in', 'members', u.id, 'two-step');
+      return { data: { user: pub(u) }, headers: appSession(u.id) };
+    }
+    case 'POST files': {
+      signedIn(); ready();
+      if (!Object.values(m.collections).some((c) => Object.values(c.fields).some((f) => f.type === 'file'))) throw new Fail(404, 'This site does not take files.');
+      limitApp('file', site.slug, req, 60);
+      if (get('SELECT COUNT(*) n FROM app_files WHERE owner = ? AND record IS NULL', user.id).n >= 20) throw new Fail(429, 'Please finish your earlier uploads first.');
+      if (Number(req.headers['content-length']) > 10485760) throw new Fail(413, 'That file is too large. The limit is 10 MB.');
+      if ((get('SELECT SUM(size) n FROM app_files WHERE project_id = ?', site.id).n || 0) > 2 * 1024 ** 3) throw new Fail(507, 'This site has no room for more files.');
+      const data = await readRaw(req, 10485760), type = fileType(data);
+      if (!type) throw new Fail(400, 'Please choose a PDF, JPG, PNG or WebP file.');
+      let name = 'file';
+      try { name = decodeURIComponent(req.headers['x-file-name'] || '').replace(/[\u0000-\u001f\u007f\\/]/g, '').trim().slice(0, 120) || 'file'; } catch { /* keep the plain name */ }
+      const id = crypto.randomUUID();
+      fs.writeFileSync(path.join(FILES, id), lock(data), { mode: 0o600 });
+      run('INSERT INTO app_files VALUES(?,?,?,NULL,?,?,?,?)', id, site.id, user.id, name, type, data.length, Date.now());
+      return { data: { id, name, size: data.length, type } };
+    }
     case 'POST signup': {
       limitApp('signup', site.slug, req, 10);
       if (!m.signup.roles.length) throw new Fail(403, 'Sign-up is not open on this site.');
@@ -1087,6 +1270,7 @@ async function appApi(req, site, parts) {
       if (get('SELECT 1 x FROM app_users WHERE project_id = ? AND email = ?', site.id, email)) throw new Fail(409, 'That email already has an account. Please sign in.');
       const u = { id: crypto.randomUUID(), name, email, role };
       run('INSERT INTO app_users VALUES(?,?,?,?,?,?,?)', u.id, site.id, email, name, hash, role, Date.now());
+      logApp(site.id, u, 'account created', 'members', u.id, role);
       return { data: { user: u }, headers: appSession(u.id) };
     }
     case 'POST login': {
@@ -1094,6 +1278,12 @@ async function appApi(req, site, parts) {
       const u = get('SELECT * FROM app_users WHERE project_id = ? AND email = ?', site.id, String(body.email || '').trim().toLowerCase());
       const ok = await checkPass(String(body.password || '').slice(0, 200), u ? u.pass : await DUMMY);
       if (!u || !ok) throw new Fail(401, 'Wrong email or password.');
+      if (twoStepOn(u.id)) {
+        const ticket = crypto.randomBytes(32).toString('hex');
+        tickets.set(sha(ticket), { site: site.id, user: u.id, pass: u.pass, tries: 0, expires: Date.now() + 5 * 60000 });
+        return { data: { twoStep: true, ticket } };
+      }
+      logApp(site.id, u, 'signed in', 'members', u.id, '');
       return { data: { user: pub(u) }, headers: appSession(u.id) };
     }
     case 'POST logout': if (t) run('DELETE FROM app_sessions WHERE token = ?', sha(t)); return { data: { ok: true }, headers: appCookie('', 0) };
@@ -1119,14 +1309,36 @@ async function appApi(req, site, parts) {
         if (!r) throw new Fail(400, 'This link has expired or was already used. Ask for a new one.');
         run('DELETE FROM app_resets WHERE user_id = ?', r.user_id); run('DELETE FROM app_sessions WHERE user_id = ?', r.user_id);
         run('UPDATE app_users SET pass = ? WHERE id = ?', hash, r.user_id);
+        logApp(site.id, get('SELECT * FROM app_users WHERE id = ?', r.user_id), 'password reset', 'members', r.user_id, '');
         return r.user_id;
       });
-      return { data: { next: mainPage(site) }, headers: appSession(id) };
+      // A reset link alone must not get past two-step sign-in.
+      return { data: { next: mainPage(site) }, headers: twoStepOn(id) ? {} : appSession(id) };
     }
-    default: return { data: handleApp(appStore(site.id), m, user, req.method, parts, body) };
+    default: {
+      ready();
+      const data = tx(() => handleApp(appStore(site.id), m, user, req.method, parts, body));
+      if (data && data.openFile) return { file: get('SELECT * FROM app_files WHERE id = ? AND project_id = ?', data.openFile, site.id) };
+      return { data };
+    }
   }
 }
 const RESET_PAGE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Choose a new password</title><style>body{font:18px/1.5 system-ui;max-width:24rem;margin:12vh auto;padding:0 24px;color:#1b2433}label,input,button{display:block;width:100%;box-sizing:border-box;font:inherit}input,button{padding:12px;margin:8px 0 16px;border:1px solid #8a94a6;border-radius:8px}button{background:#14233d;color:#fff;font-weight:600}</style><h1>Choose a new password</h1><form><label>New password, at least 10 characters<input type="password" minlength="10" required autocomplete="new-password"></label><button>Save and sign in</button><p role="status"></p></form><script>var f=document.querySelector('form'),o=document.querySelector('p'),t=location.hash.slice(1);history.replaceState(null,'',location.pathname);f.onsubmit=function(e){e.preventDefault();o.textContent='Saving…';fetch('/_verixo/api/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:t,password:f.querySelector('input').value})}).then(function(r){return r.json().then(function(d){if(!r.ok)throw Error(d.error);location.replace(d.next)})}).catch(function(x){o.textContent=x.message})}</script></html>`;
+const SECURITY_PAGE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign-in security</title><style>body{font:18px/1.55 system-ui;max-width:28rem;margin:6vh auto;padding:0 24px 40px;color:#1b2433;background:#fff}input,button,.btn{display:block;width:100%;box-sizing:border-box;font:inherit;padding:13px;margin:8px 0 16px;border:1px solid #667;border-radius:8px;text-align:center;text-decoration:none}input{text-align:left}button,.btn{background:#14233d;color:#fff;font-weight:600}.plain{background:#fff;color:#14233d}code{font-size:19px;word-break:break-all;background:#eef1f6;padding:2px 6px;border-radius:5px}[hidden]{display:none}#o{color:#a11}li{margin:6px 0}</style>
+<h1>Two-step sign-in</h1><p id="top">Loading…</p>
+<form id="a" hidden><p>This keeps private details safe even if someone learns your password. You need a free authenticator app on your phone, such as Google Authenticator, Microsoft Authenticator or 2FAS.</p><label>Your password<input type="password" required autocomplete="current-password"></label><button>Start</button></form>
+<form id="b" hidden><p><b>1.</b> On your phone, tap this to add the account:</p><a class="btn plain" id="l">Open my authenticator app</a><p>Or choose "Enter a setup key" in the app and type:</p><p><code id="k"></code></p><p><b>2.</b> Enter the 6-digit code that the app shows.</p><label>Code<input inputmode="numeric" autocomplete="one-time-code" required maxlength="7"></label><button>Turn on</button></form>
+<div id="c" hidden><p><b>Two-step sign-in is on.</b> Save these recovery codes somewhere safe. Each one works once if you lose your phone. They are not shown again.</p><ul id="r"></ul><button id="copy" class="plain">Copy the codes</button><button id="done">I have saved them</button></div>
+<form id="d" hidden><label>To turn it off, enter a code<input inputmode="numeric" autocomplete="one-time-code" required maxlength="12"></label><button class="plain">Turn off</button></form>
+<p id="o" role="status"></p><p><a id="back" href="/">Back</a></p>
+<script>var $=function(i){return document.getElementById(i)},next='/';try{var u=new URL(new URLSearchParams(location.search).get('next')||'/',location.origin);if(u.origin===location.origin&&u.pathname.indexOf('/_verixo')!==0)next=u.pathname+u.search}catch(e){}$('back').href=next;
+function call(m,p,b){return fetch('/_verixo/api/'+p,{method:m,headers:m==='GET'?{}:{'Content-Type':'application/json'},body:m==='GET'?undefined:JSON.stringify(b||{})}).then(function(r){return r.json().then(function(d){if(!r.ok)throw Error(d.error);return d})})}
+function only(i){['a','b','c','d'].forEach(function(x){$(x).hidden=x!==i})}function err(e){$('o').textContent=e.message}
+function on(i,f){$(i).onsubmit=function(e){e.preventDefault();$('o').textContent='';f(e.target.querySelector('input').value).catch(err)}}
+call('GET','twostep').then(function(d){$('top').textContent=d.user.email+(d.on?'. Two-step sign-in is on.':d.required?'. Your role must set this up before you can continue.':'');if(!d.on)only('a');else if(!d.required)only('d')}).catch(function(e){$('top').textContent=e.message});
+on('a',function(v){return call('POST','twostep-start',{password:v}).then(function(d){$('l').href=d.link;$('k').textContent=d.key.replace(/(.{4})/g,'$1 ').trim();only('b')})});
+on('b',function(v){return call('POST','twostep-confirm',{code:v}).then(function(d){d.recovery.forEach(function(c){var l=document.createElement('li'),k=document.createElement('code');k.textContent=c;l.append(k);$('r').append(l)});$('copy').onclick=function(){navigator.clipboard.writeText(d.recovery.join('\\n')).then(function(){$('copy').textContent='Copied'},err)};$('done').onclick=function(){location.replace(next)};$('top').textContent='';only('c')})});
+on('d',function(v){return call('POST','twostep-off',{code:v}).then(function(){location.reload()})});</script></html>`;
 const FORM_SCRIPT = `<script>addEventListener('submit',function(e){var f=e.target;if(!f.matches||!f.matches('form[data-verixo-form]'))return;e.preventDefault();var b=f.querySelector('[type=submit],button:not([type])'),o=f.querySelector('[data-verixo-status]'),d={};if(!o){o=document.createElement('p');o.setAttribute('data-verixo-status','');o.setAttribute('role','status');f.append(o)}new FormData(f).forEach(function(v,k){if(typeof v==='string')d[k]=d[k]?d[k]+', '+v:v});if(b)b.disabled=true;o.textContent='Sending…';fetch('/_verixo/form',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fields:d,page:location.pathname})}).then(function(r){return r.json().then(function(j){if(!r.ok)throw Error(j.error);o.textContent='Thank you. Your message has been sent.';f.reset()})}).catch(function(x){o.textContent=x&&x.message&&!/fetch|JSON/i.test(x.message)?x.message:'Your message could not be sent. Please try again.'}).finally(function(){if(b)b.disabled=false})})</script>`;
 const formHits = new Map();
 // A plan that was running when the server restarted is shown as paused.
@@ -1156,15 +1368,17 @@ async function serveSite(req, res, slug) {
   try { path_ = decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, ''); } catch { return reply(400, 'text/plain', 'Bad request'); }
   if (path_ === '_verixo/sdk.js') return reply(200, 'text/javascript', SDK);
   if (path_ === '_verixo/reset' && site.app) return reply(200, 'text/html', RESET_PAGE, { 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY' });
+  if (path_ === '_verixo/security' && site.app) return reply(200, 'text/html', SECURITY_PAGE, { 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY' });
   if (path_.startsWith('_verixo/api/')) {
     const json = (status, data, extra) => reply(status, 'application/json', JSON.stringify(data), { 'Cache-Control': 'no-store', ...extra });
     try {
-      const { data, headers } = await appApi(req, site, path_.slice(12).split('/').filter(Boolean));
+      const { data, headers, file } = await appApi(req, site, path_.slice(12).split('/').filter(Boolean));
+      if (file) return sendFile(res, file);
       return json(200, data, headers);
     } catch (e) {
       const known = e instanceof Fail || e instanceof AppError;
       if (!known) console.error(e);
-      return json(known ? e.status : 500, { error: known ? e.message : 'Something went wrong. Please try again.' });
+      return json(known ? e.status : 500, { error: known ? e.message : 'Something went wrong. Please try again.', code: known ? e.code : undefined }, e.status === 413 ? { Connection: 'close' } : {});
     }
   }
   if (path_ === '_verixo/form') {
@@ -1207,7 +1421,7 @@ const server = http.createServer(async (req, res) => {
   if (slugOf(host) && slugOf(host) !== 'www') return serveSite(req, res, slugOf(host)).catch((e) => { console.error(e); if (!res.headersSent) res.writeHead(500); res.end(); });
   const send = (status, data) => {
     if (res.headersSent) return;
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Verixo': VERSION });
     res.end(JSON.stringify(data));
   };
   try {
@@ -1233,7 +1447,7 @@ const server = http.createServer(async (req, res) => {
     send(e.status || 500, { error: e instanceof Fail ? e.message : 'Something went wrong. Please try again.' });
   }
 });
-server.requestTimeout = 60000;
+server.requestTimeout = 180000;
 server.listen(PORT, '127.0.0.1', () => console.log(`Verixo backend running on port ${PORT}`));
 VERIXO_FILE
 cat > "$REPO/src/main.jsx" <<'VERIXO_FILE'
@@ -1249,6 +1463,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createPreviewApp } from './previewApp.js'
 import { buildPage, entryPage, resolvePath } from './preview.js'
 
+const VERSION = '1.6'
 async function api(method, path, body) {
   let res
   try {
@@ -1258,6 +1473,8 @@ async function api(method, path, body) {
       body: method === 'GET' ? undefined : JSON.stringify(body || {}),
     })
   } catch { throw new Error('Cannot reach Verixo. Check your connection and try again.') }
+  const live = res.headers.get('X-Verixo')
+  if (live && live !== VERSION) window.dispatchEvent(new CustomEvent('verixo-update', { detail: live }))
   const data = await res.json().catch(() => null)
   if (!res.ok || !data) {
     const err = new Error((data && data.error) || 'Verixo did not answer properly. Please try again.')
@@ -1618,19 +1835,25 @@ function Data({ project, me, onFail }) {
   const [app, setApp] = useState(null)
   const [open, setOpen] = useState('members')
   const [rows, setRows] = useState(null)
+  const [log, setLog] = useState(null)
   const base = `projects/${project.id}`
   const load = () => api('GET', `${base}/app`).then(setApp).catch(onFail)
-  const loadRows = () => { setRows(null); if (open !== 'members') api('GET', `${base}/records?collection=${encodeURIComponent(open)}`).then(setRows).catch(onFail) }
+  const loadRows = () => {
+    setRows(null)
+    if (open === '*activity') api('GET', `${base}/activity`).then((d) => { setLog(d); setRows([]) }).catch(onFail)
+    else if (open !== 'members') api('GET', `${base}/records?collection=${encodeURIComponent(open)}`).then(setRows).catch(onFail)
+  }
+  const older = () => api('GET', `${base}/activity?before=${log.items[log.items.length - 1].id}`).then((d) => setLog({ intact: d.intact, items: [...log.items, ...d.items], end: d.items.length < 100 })).catch(onFail)
   useEffect(() => { load() }, [])
   useEffect(loadRows, [open])
   if (!app) return <p className="empty">Loading…</p>
   const names = Object.fromEntries(app.members.map((m) => [m.id, m.name]))
   const col = app.collections.find((c) => c.name === open)
-  const value = (f, v) => (f.type === 'user' ? names[v] || cell(v) : f.type === 'users' ? (v || []).map((x) => names[x] || x).join(', ') : f.type === 'boolean' && v !== null && v !== undefined ? (v ? 'Yes' : 'No') : cell(v))
+  const value = (f, v, r) => (f.type === 'file' ? (v ? r?.files?.[v] || 'File' : '') : f.type === 'user' ? names[v] || cell(v) : f.type === 'users' ? (v || []).map((x) => names[x] || x).join(', ') : f.type === 'boolean' && v !== null && v !== undefined ? (v ? 'Yes' : 'No') : cell(v))
   const change = async (method, path, body, question) => { if (question && !window.confirm(question)) return; try { await api(method, `${base}/${path}`, body); await load(); loadRows() } catch (e) { onFail(e) } }
   const download = () => {
     const data = open === 'members' ? [['Name', 'Email', 'Role', 'Joined'], ...app.members.map((m) => [m.name, m.email, m.role, new Date(m.created).toISOString()])]
-      : [['Id', 'Created by', 'Created', ...col.fields.map((f) => title(f.key))], ...rows.map((r) => [r.id, r.owner, new Date(r.created).toISOString(), ...col.fields.map((f) => value(f, r.data[f.key]))])]
+      : [['Id', 'Created by', 'Created', ...col.fields.map((f) => title(f.key))], ...rows.map((r) => [r.id, r.owner, new Date(r.created).toISOString(), ...col.fields.map((f) => value(f, r.data[f.key], r))])]
     const url = URL.createObjectURL(new Blob(['\ufeff' + csv(data)], { type: 'text/csv' })), a = document.createElement('a')
     a.href = url; a.download = `${open}.csv`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
@@ -1638,22 +1861,29 @@ function Data({ project, me, onFail }) {
     <div className="publish data">
       {app.errors.length > 0 && <p className="warn">The app settings need fixing: {app.errors[0]} Ask Verixo to fix them.</p>}
       {!project.site && <p className="notice">Members and records appear here once the app is published and people use it. Preview uses separate test data.</p>}
-      <div className="row"><select aria-label="What to show" value={open} onChange={(e) => setOpen(e.target.value)}>
+      <div className="row"><select aria-label="What to show" value={open} onChange={(e) => { setRows(null); setLog(null); setOpen(e.target.value) }}>
         <option value="members">Members ({app.members.length})</option>
         {app.collections.map((c) => <option key={c.name} value={c.name}>{title(c.name)} ({c.count})</option>)}
-      </select><button onClick={() => { load(); loadRows() }}>Refresh</button><button onClick={download} disabled={open === 'members' ? !app.members.length : !rows?.length}>Download CSV</button></div>
+        <option value="*activity">Activity log</option>
+      </select><button onClick={() => { load(); loadRows() }}>Refresh</button>{open !== '*activity' && <button onClick={download} disabled={open === 'members' ? !app.members.length : !rows?.length}>Download CSV</button>}</div>
       {open === 'members' ? <>
         <p className="muted">{app.managers?.length ? `To run the app yourself, sign up on the live site, then set your role to ${app.managers.join(' or ')} here.` : 'Change what each member can do by changing their role.'}</p>
         {!app.members.length && <p className="muted">No members yet.</p>}
-        <ul className="inbox">{app.members.map((m) => <li key={m.id}><strong>{m.name}</strong><div className="muted">{m.email} · Joined {when(m.created)}</div>
+        <ul className="inbox">{app.members.map((m) => <li key={m.id}><strong>{m.name}</strong><div className="muted">{m.email} · Joined {when(m.created)}{m.twoStep ? ' · Two-step on' : ''}</div>
           <div className="row"><select aria-label={`Role for ${m.name}`} value={m.role} onChange={(e) => change('PATCH', 'member', { id: m.id, role: e.target.value }, `Change ${m.name} to ${title(e.target.value)}?`)}>
             {!app.roles.includes(m.role) && <option>{m.role}</option>}{app.roles.map((r) => <option key={r} value={r}>{title(r)}</option>)}</select>
+          {m.twoStep && <button className="link" onClick={() => change('DELETE', 'twostep', { id: m.id }, `Reset two-step sign-in for ${m.name}? Only do this if you are sure it is really them asking. They will be signed out and must set it up again if their role needs it.`)}>Reset two-step</button>}
           <button className="link danger" onClick={() => change('DELETE', 'member', { id: m.id }, `Remove ${m.name}'s account? Records they created stay. This cannot be undone.`)}>Remove</button></div></li>)}</ul>
-      </> : !rows ? <p className="muted">Loading…</p> : <>
+      </> : !rows || (open === '*activity' && !log) ? <p className="muted">Loading…</p> : open === '*activity' ? <>
+        {log.intact ? <p className="muted">Written by the server. Nobody can edit it from the app or from Verixo.</p> : <p className="warn">Part of this log no longer matches its fingerprint. Someone may have changed the database directly.</p>}
+        {!log.items.length && <p className="muted">Nothing has happened on the live site yet.</p>}
+        <ul className="inbox">{log.items.map((l) => <li key={l.id}><strong>{l.name}</strong> <span className="muted">{l.role !== l.name.toLowerCase() ? `${title(l.role)} · ` : ''}{when(l.at)}</span><div>{title(l.action)}: {title(l.area)}{l.detail ? ` (${l.detail})` : ''}</div></li>)}</ul>
+        {log.items.length >= 100 && !log.end && <button onClick={older}>Show older</button>}
+      </> : <>
         {!rows.length && <p className="muted">No records yet.</p>}
         {rows.length > 200 && <p className="muted">Showing the newest 200. Download the CSV for up to 5,000.</p>}
         <ul className="inbox">{rows.slice(0, 200).map((r) => <li key={r.id}><span className="muted">{when(r.created)}{r.owner ? ` · ${r.owner}` : ''}</span>
-          <dl>{col.fields.map((f) => <div key={f.key}><dt>{title(f.key)}</dt><dd>{value(f, r.data[f.key]) || '–'}</dd></div>)}</dl>
+          <dl>{col.fields.map((f) => <div key={f.key}><dt>{title(f.key)}</dt><dd>{f.type === 'file' && r.data[f.key] ? <a href={`/api/${base}/file?id=${encodeURIComponent(r.data[f.key])}`} target="_blank" rel="noopener">{value(f, r.data[f.key], r)}</a> : value(f, r.data[f.key], r) || '–'}</dd></div>)}</dl>
           <button className="link danger" onClick={() => change('DELETE', 'records', { id: r.id }, 'Delete this record? This cannot be undone.')}>Delete</button></li>)}</ul>
       </>}
     </div>
@@ -1766,6 +1996,8 @@ export default function App() {
   const [me, setMe] = useState(undefined)
   const [open, setOpen] = useState(() => window.location.hash.slice(1))
   const [error, setError] = useState('')
+  const [update, setUpdate] = useState('')
+  useEffect(() => { const f = (e) => setUpdate(e.detail); window.addEventListener('verixo-update', f); return () => window.removeEventListener('verixo-update', f) }, [])
   useEffect(() => { api('GET', 'me').then(setMe).catch((e) => { setMe(null); if (e.status !== 401) setError(e.message) }) }, [])
   useEffect(() => {
     const sync = () => setOpen(window.location.hash.slice(1))
@@ -1778,6 +2010,7 @@ export default function App() {
   const signOut = async () => { try { await api('POST', 'logout'); go(''); setMe(null) } catch (e) { fail(e) } }
   return (
     <>
+      {update && <div className="update" role="status"><span>Verixo has been updated.</span><button onClick={() => { window.location.href = `/?v=${encodeURIComponent(update)}-${Date.now()}${window.location.hash}` }}>Load the new version</button></div>}
       {error && <div className="toast" role="alert"><span>{error}</span><button onClick={() => setError('')}>Close</button></div>}
       {me === undefined && <p className="empty">Loading…</p>}
       {me !== undefined && (token || me === null) && <Auth key={token || 'auth'} token={token} onDone={(u) => { setError(''); if (token) go(''); setMe(u) }} />}
@@ -1852,7 +2085,7 @@ import { checkManifest, handle, AppError } from './engine.mjs'
 
 export function createPreviewApp() {
   let manifest = null, session = null, count = 0
-  const users = new Map(), records = new Map()
+  const users = new Map(), records = new Map(), files = new Map(), log = []
   const id = (kind) => `${kind}-${++count}`
   const table = (c) => { if (!records.has(c)) records.set(c, new Map()); return records.get(c) }
   const store = {
@@ -1861,6 +2094,9 @@ export function createPreviewApp() {
     insert: (c, owner, data) => { const now = Date.now() + count, r = { id: id('record'), owner, created: now, updated: now, data }; table(c).set(r.id, r); return r },
     update: (c, i, data) => { const r = { ...table(c).get(i), data, updated: Date.now() }; table(c).set(i, r); return r },
     remove: (c, i) => { table(c).delete(i) },
+    file: (i) => files.get(i), attach: (i, r) => { files.get(i).record = r }, dropFile: (i) => { files.delete(i) },
+    log: (u, action, area, target, detail) => { log.unshift({ id: log.length + 1, at: Date.now(), name: u ? u.name : 'Visitor', role: u ? u.role : null, action, area, target, detail }) },
+    activity: (limit, before) => ({ items: log.filter((x) => !before || x.id < before).slice(0, limit) }),
   }
   const add = (name, email, role) => { const u = { id: id('member'), name, email, role, created: Date.now() }; users.set(u.id, u); return u }
   const pub = (u) => u && { id: u.id, name: u.name, email: u.email, role: u.role }
@@ -1881,6 +2117,14 @@ export function createPreviewApp() {
       switch (`${method} ${path}`) {
         case 'GET me': return { user: pub(user) }
         case 'POST logout': session = null; return { ok: true }
+        case 'POST files': {
+          if (!user) throw new AppError(401, 'Please sign in.')
+          const type = (/^data:(application\/pdf|image\/(?:jpeg|png|webp));/.exec(body.url || '') || [])[1]
+          if (!type) throw new AppError(400, 'Please choose a PDF, JPG, PNG or WebP file.')
+          const f = { id: id('file'), name: String(body.name || 'file'), size: Number(body.size) || 0, type, url: body.url, owner: user.id, record: null }
+          files.set(f.id, f)
+          return { id: f.id, name: f.name, size: f.size, type }
+        }
         case 'POST forgot': return { ok: true }
         case 'POST login': { const u = find(body.email); if (!u) throw new AppError(401, 'No test member has that email. Sign up first, or use "Preview as" above.'); session = u.id; return { user: pub(u) } }
         case 'POST signup': {
@@ -1906,7 +2150,7 @@ cat > "$REPO/src/engine.mjs" <<'VERIXO_FILE'
 export class AppError extends Error { constructor(status, message) { super(message); this.status = status } }
 const fail = (status, message) => { throw new AppError(status, message) }
 const NAME = /^[a-z][a-zA-Z0-9_]{0,39}$/
-const TYPES = ['text', 'longtext', 'number', 'boolean', 'date', 'datetime', 'time', 'email', 'phone', 'url', 'choice', 'list', 'user', 'users', 'ref']
+const TYPES = ['text', 'longtext', 'number', 'boolean', 'date', 'datetime', 'time', 'email', 'phone', 'url', 'choice', 'list', 'user', 'users', 'ref', 'file']
 const SPECIAL = ['public', 'members', 'owner', 'nobody']
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
 const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -1939,6 +2183,10 @@ export function checkManifest(source) {
   const directory = isObject(m.directory) ? m.directory : {}
   const out = { roles, managers, signup: { roles: open }, directory: { read: rule(directory.read || managers, 'directory.read'), emails: rule(directory.emails || managers, 'directory.emails') }, collections: {} }
   if (['public', 'owner'].some((t) => [...out.directory.read, ...out.directory.emails].includes(t))) errors.push('directory rules can only use roles or "members".')
+  // Managers must use two-step sign-in unless the app says otherwise; other roles can be added.
+  const steps = isObject(m.security) && m.security.twoStep !== undefined ? m.security.twoStep : managers
+  if (!Array.isArray(steps) || steps.some((r) => !roles.includes(r))) errors.push('verixo.json security.twoStep must be a list of roles.')
+  out.twoStep = Array.isArray(steps) ? steps : managers
   const names = isObject(m.collections) ? Object.keys(m.collections) : []
   if (names.length > 40) errors.push('verixo.json can have up to 40 collections.')
   for (const name of names.slice(0, 40)) {
@@ -1953,6 +2201,7 @@ export function checkManifest(source) {
       if (!isObject(f) || !TYPES.includes(f.type)) { errors.push(`${at} field ${key} needs a valid type.`); continue }
       if (f.type === 'choice' && (!Array.isArray(f.options) || !f.options.length || f.options.some((o) => typeof o !== 'string'))) errors.push(`${at} field ${key} needs a list of text options.`)
       if (f.type === 'ref' && !names.includes(f.to)) errors.push(`${at} field ${key} refers to an unknown collection.`)
+      if (f.type === 'file' && f.accept !== undefined && (!Array.isArray(f.accept) || !f.accept.length || f.accept.some((a) => !['pdf', 'image'].includes(a)))) errors.push(`${at} field ${key} accept can only list "pdf" and "image".`)
       fields[key] = f
     }
     for (const [key, f] of Object.entries(fields)) for (const k of ['read', 'write']) if (f[k] !== undefined) rule(f[k], `${at} field ${key} ${k}`, fields)
@@ -1981,7 +2230,7 @@ export function allowed(rule, user, record) {
   })
 }
 
-function cleanValue(store, key, f, v) {
+function cleanValue(store, key, f, v, user, recordId) {
   const label = f.label || key.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').toLowerCase()
   if (v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length && f.required)) {
     if (f.required) fail(400, `Please fill in ${label}.`)
@@ -2004,13 +2253,28 @@ function cleanValue(store, key, f, v) {
     case 'user': if (typeof v !== 'string' || !store.user(v)) bad(); return v
     case 'users': if (!Array.isArray(v) || v.length > 50 || v.some((x) => typeof x !== 'string' || !store.user(x))) bad(); return [...new Set(v)]
     case 'ref': if (typeof v !== 'string' || !store.get(f.to, v)) bad(); return v
+    case 'file': {
+      const id = isObject(v) ? v.id : v, info = typeof id === 'string' && store.file(id)
+      // A file can be used by the person who uploaded it, once, or stay on the record it already belongs to.
+      if (!info || (info.record ? info.record !== recordId : !user || info.owner !== user.id)) bad()
+      if (f.accept && !f.accept.includes(info.type === 'application/pdf' ? 'pdf' : 'image')) fail(400, `${label} must be ${f.accept.includes('pdf') ? 'a PDF' : 'an image'}.`)
+      return id
+    }
     default: return bad()
   }
 }
 
-const show = (store, col, rec, user) => {
+const showFile = (store, name, rec, k) => {
+  const info = rec.data[k] && store.file(rec.data[k])
+  return info ? { id: info.id, name: info.name, size: info.size, type: info.type, url: info.url || `/_verixo/api/data/${name}/${rec.id}/files/${k}` } : null
+}
+const fileFields = (col) => Object.keys(col.fields).filter((k) => col.fields[k].type === 'file')
+// What changed, for the activity log: field names, and values only for choices, never what people typed.
+const changes = (col, before, after) => Object.keys(col.fields).filter((k) => JSON.stringify(before[k] ?? null) !== JSON.stringify(after[k] ?? null))
+  .map((k) => (['choice', 'boolean'].includes(col.fields[k].type) ? `${k}: ${before[k] ?? 'none'} to ${after[k] ?? 'none'}` : k)).join(', ')
+const show = (store, name, col, rec, user) => {
   const out = { id: rec.id, owner: user ? rec.owner : null, ownerName: user && rec.owner ? (store.user(rec.owner) || {}).name || 'Former member' : null, created: rec.created, updated: rec.updated }
-  for (const [k, f] of Object.entries(col.fields)) if (!f.read || allowed(f.read, user, rec)) out[k] = has(rec.data, k) ? rec.data[k] : null
+  for (const [k, f] of Object.entries(col.fields)) if (!f.read || allowed(f.read, user, rec)) out[k] = f.type === 'file' ? showFile(store, name, rec, k) : has(rec.data, k) ? rec.data[k] : null
   return out
 }
 const checkUnique = (store, name, col, data, id) => {
@@ -2035,12 +2299,20 @@ export function handle(store, m, user, method, parts, body) {
       const target = store.user(parts[1])
       if (!target) fail(404, 'Member not found.')
       if (target.id === user.id) fail(400, 'You cannot change your own role.')
+      const was = target.role
       store.setRole(target.id, body.role)
+      store.log(user, 'role changed', 'members', target.id, `${was} to ${body.role}`)
       return { id: target.id, name: target.name, role: body.role }
     }
     fail(404, 'Not found.')
   }
-  if (parts[0] !== 'data' || !has(m.collections, parts[1] || '') || parts.length > 3) fail(404, 'Not found.')
+  if (parts[0] === 'activity' && parts.length === 1 && method === 'GET') {
+    if (!user) fail(401, 'Please sign in.')
+    if (!m.managers.includes(user.role)) fail(403, 'You do not have access to this.')
+    return store.activity(Math.min(200, Math.max(1, Math.floor(Number(body.limit)) || 50)), Math.floor(Number(body.before)) || 0)
+  }
+  const wantsFile = parts.length === 5 && parts[3] === 'files' && method === 'GET'
+  if (parts[0] !== 'data' || !has(m.collections, parts[1] || '') || (parts.length > 3 && !wantsFile)) fail(404, 'Not found.')
   const name = parts[1], col = m.collections[name], id = parts[2]
   const need = (rule, rec) => { if (!allowed(rule, user, rec)) fail(user ? 403 : 401, user ? 'You do not have access to this.' : 'Please sign in.') }
   if (method === 'GET' && !id) {
@@ -2050,7 +2322,7 @@ export function handle(store, m, user, method, parts, body) {
     for (const k of Object.keys(where)) if (!visible(k)) fail(400, `Unknown field: ${k.slice(0, 40)}`)
     const key = sort.replace(/^-/, ''), down = sort.startsWith('-')
     if (!visible(key)) fail(400, `Unknown field: ${key.slice(0, 40)}`)
-    let rows = store.list(name).filter((r) => allowed(col.read, user, r)).map((r) => show(store, col, r, user))
+    let rows = store.list(name).filter((r) => allowed(col.read, user, r)).map((r) => show(store, name, col, r, user))
     // Filters run on what this person may see, so they cannot be used to guess hidden fields.
     rows = rows.filter((r) => Object.entries(where).every(([k, want]) => {
       const v = r[k] === undefined ? null : r[k]
@@ -2071,14 +2343,23 @@ export function handle(store, m, user, method, parts, body) {
     for (const [k, f] of Object.entries(col.fields)) {
       const open = !f.write || allowed(f.write, user, mine)
       const v = open && has(body, k) && body[k] !== '' && body[k] !== null ? body[k] : f.default
-      data[k] = cleanValue(store, k, open ? f : { ...f, required: false }, v)
+      data[k] = cleanValue(store, k, open ? f : { ...f, required: false }, v, user)
     }
     checkUnique(store, name, col, data)
-    return show(store, col, store.insert(name, user ? user.id : null, data), user)
+    const made = store.insert(name, user ? user.id : null, data)
+    for (const k of fileFields(col)) if (data[k]) store.attach(data[k], made.id)
+    store.log(user, 'created', name, made.id, '')
+    return show(store, name, col, made, user)
   }
   const rec = id && store.get(name, id)
   if (!rec || !allowed(col.read, user, rec)) fail(404, 'Not found.')
-  if (method === 'GET') return show(store, col, rec, user)
+  if (wantsFile) {
+    const k = parts[4], f = has(col.fields, k) && col.fields[k]
+    if (!f || f.type !== 'file' || !rec.data[k] || (f.read && !allowed(f.read, user, rec))) fail(404, 'Not found.')
+    store.log(user, 'opened file', name, rec.id, k)
+    return { openFile: rec.data[k] }
+  }
+  if (method === 'GET') return show(store, name, col, rec, user)
   if (method === 'PATCH') {
     need(col.update, rec)
     const data = { ...rec.data }
@@ -2086,12 +2367,20 @@ export function handle(store, m, user, method, parts, body) {
       const f = has(col.fields, k) && col.fields[k]
       if (!f) fail(400, `Unknown field: ${k.slice(0, 40)}`)
       if (f.write && !allowed(f.write, user, rec)) fail(403, `You cannot change ${k}.`)
-      data[k] = cleanValue(store, k, f, v)
+      data[k] = cleanValue(store, k, f, v, user, rec.id)
     }
     checkUnique(store, name, col, data, rec.id)
-    return show(store, col, store.update(name, rec.id, data), user)
+    for (const k of fileFields(col)) if (data[k] !== rec.data[k]) {
+      if (data[k]) store.attach(data[k], rec.id)
+      if (rec.data[k] && !fileFields(col).some((x) => data[x] === rec.data[k])) store.dropFile(rec.data[k])
+    }
+    const what = changes(col, rec.data, data)
+    if (what) store.log(user, 'changed', name, rec.id, what)
+    return show(store, name, col, store.update(name, rec.id, data), user)
   }
-  if (method === 'DELETE') { need(col.delete, rec); store.remove(name, rec.id); return { ok: true } }
+  if (method === 'DELETE') { need(col.delete, rec)
+    for (const k of fileFields(col)) if (rec.data[k]) store.dropFile(rec.data[k])
+    store.remove(name, rec.id); store.log(user, 'deleted', name, rec.id, ''); return { ok: true } }
   return fail(405, 'Not allowed.')
 }
 
@@ -2102,17 +2391,35 @@ if(preview)addEventListener('message',function(e){var d=e.data;if(e.source!==par
 function call(method,path,body){
   if(preview)return new Promise(function(ok,no){var id=++n;wait[id]=[ok,no];parent.postMessage({verixo:'call',id:id,method:method,path:path,body:JSON.parse(JSON.stringify(body||{}))},'*')});
   var get=method==='GET',url='/_verixo/api/'+path+(get&&body?'?q='+encodeURIComponent(JSON.stringify(body)):'');
-  return fetch(url,{method:method,headers:get?{}:{'Content-Type':'application/json'},body:get?undefined:JSON.stringify(body||{})}).catch(function(){throw new Error('Cannot connect. Please check your connection and try again.')}).then(function(r){return r.json().catch(function(){return{}}).then(function(d){if(!r.ok)throw Object.assign(new Error(d.error||'Something went wrong. Please try again.'),{status:r.status});return d})});
+  return fetch(url,{method:method,headers:get?{}:{'Content-Type':'application/json'},body:get?undefined:JSON.stringify(body||{})}).catch(function(){throw new Error('Cannot connect. Please check your connection and try again.')}).then(function(r){return r.json().catch(function(){return{}}).then(function(d){if(!r.ok)throw Object.assign(new Error(d.error||'Something went wrong. Please try again.'),{status:r.status,code:d.code});return d})}).catch(function(e){if(e.code==='two_step_setup')location.assign('/_verixo/security?next='+encodeURIComponent(location.pathname+location.search));throw e});
 }
+function askCode(ticket){return new Promise(function(ok,no){
+  var d=document.createElement('dialog');d.style.cssText='box-sizing:border-box;font:17px/1.5 system-ui;max-width:22rem;width:88%;border:0;border-radius:14px;padding:24px;color:#1b2433;background:#fff;box-shadow:0 10px 50px rgba(0,0,0,.4)';
+  d.innerHTML='<form style="margin:0"><h2 style="margin:0 0 8px;font-size:21px">Enter your code</h2><p style="margin:0 0 12px">Open your authenticator app and enter the 6-digit code, or use a recovery code.</p><label>Code<input autocomplete="one-time-code" autocapitalize="off" required maxlength="20" style="display:block;width:100%;box-sizing:border-box;font:inherit;padding:12px;margin:6px 0 12px;border:1px solid #667;border-radius:8px;background:#fff;color:#1b2433"></label><p role="status" style="color:#a11;margin:0 0 8px"></p><button style="font:inherit;font-weight:600;padding:12px 18px;border:0;border-radius:8px;background:#14233d;color:#fff">Continue</button> <button type="button" style="font:inherit;padding:12px;border:0;background:none;color:#14233d">Cancel</button></form>';
+  document.body.append(d);var f=d.querySelector('form'),o=d.querySelector('[role=status]');
+  function end(fn,v){d.close();d.remove();fn(v)}
+  d.querySelector('[type=button]').onclick=function(){end(no,new Error('Sign-in cancelled.'))};d.oncancel=function(e){e.preventDefault();end(no,new Error('Sign-in cancelled.'))};
+  f.onsubmit=function(e){e.preventDefault();e.stopPropagation();o.textContent='';call('POST','login-code',{ticket:ticket,code:f.querySelector('input').value}).then(function(r){end(ok,r)},function(x){if(x.code==='start_again')return end(no,x);o.textContent=x.message})};
+  d.showModal();f.querySelector('input').focus()})}
+function upload(file){
+  if(!file||typeof file.size!=='number')return Promise.reject(new Error('Please choose a file.'));
+  if(file.size>10485760)return Promise.reject(new Error('That file is too large. The limit is 10 MB.'));
+  if(preview)return new Promise(function(ok,no){var r=new FileReader();r.onload=function(){ok(r.result)};r.onerror=function(){no(new Error('That file could not be read.'))};r.readAsDataURL(file)}).then(function(u){return call('POST','files',{name:file.name,size:file.size,url:u})});
+  return fetch('/_verixo/api/files',{method:'POST',headers:{'Content-Type':'application/octet-stream','X-File-Name':encodeURIComponent(file.name)},body:file}).catch(function(){throw new Error('The file could not be sent. Please check your connection and try again.')}).then(function(r){return r.json().catch(function(){return{}}).then(function(d){if(!r.ok)throw Object.assign(new Error(d.error||'The file could not be sent.'),{status:r.status});return d})});
+}
+// Files chosen in a form are uploaded first, then the record is saved with their ids.
+function ready(d){d=Object.assign({},d);return Object.keys(d).filter(function(k){return typeof File!=='undefined'&&d[k] instanceof File}).reduce(function(p,k){return p.then(function(){if(!d[k].size){delete d[k];return}return upload(d[k]).then(function(f){d[k]=f.id})})},Promise.resolve()).then(function(){return d})}
 function esc(v){return String(v===null||v===undefined?'':v).replace(/[&<>"'\`]/g,function(c){return'&#'+c.charCodeAt(0)+';'})}
 function Safe(s){this.s=s}Safe.prototype.toString=function(){return this.s};
 function put(v){return v instanceof Safe?v.s:Array.isArray(v)?v.map(put).join(''):v===false?'':esc(v)}
 var E=encodeURIComponent;
 window.verixo={
-  signUp:function(d){return call('POST','signup',d)},signIn:function(d){return call('POST','login',d)},signOut:function(){return call('POST','logout')},
+  signUp:function(d){return call('POST','signup',d)},signIn:function(d){return call('POST','login',d).then(function(r){return r.twoStep?askCode(r.ticket):r})},signOut:function(){return call('POST','logout')},
   me:function(){return call('GET','me').then(function(d){return d.user})},forgotPassword:function(email){return call('POST','forgot',{email:email})},
   members:function(){return call('GET','members')},setRole:function(id,role){return call('PATCH','members/'+E(id),{role:role})},
-  data:function(c){var p='data/'+E(c);return{list:function(o){return call('GET',p,o||{})},get:function(id){return call('GET',p+'/'+E(id))},create:function(d){return call('POST',p,d)},update:function(id,d){return call('PATCH',p+'/'+E(id),d)},remove:function(id){return call('DELETE',p+'/'+E(id))}}},
+  data:function(c){var p='data/'+E(c);return{list:function(o){return call('GET',p,o||{})},get:function(id){return call('GET',p+'/'+E(id))},create:function(d){return ready(d).then(function(x){return call('POST',p,x)})},update:function(id,d){return ready(d).then(function(x){return call('PATCH',p+'/'+E(id),x)})},remove:function(id){return call('DELETE',p+'/'+E(id))}}},
+  upload:upload,openFile:function(f){if(!f||!f.url)return;if(preview)return alert('This is test data. Files open on the published site.');window.open(f.url,'_blank','noopener')},
+  activity:function(o){return call('GET','activity',o||{})},security:function(){if(preview)return alert('Two-step sign-in is set up on the published site.');location.assign('/_verixo/security?next='+E(location.pathname+location.search))},
   go:function(url){preview?parent.postMessage({verixo:'open',href:String(url)},'*'):location.assign(url)},params:function(){return new URLSearchParams(preview?window.__verixoQuery:location.search)},
   html:function(s){var o=s[0];for(var i=1;i<arguments.length;i++)o+=put(arguments[i])+s[i];return new Safe(o)}
 };})();`
@@ -2185,7 +2492,7 @@ dd { white-space: pre-wrap; overflow-wrap: anywhere; }
 .work { flex: 1; min-height: 0; display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr); }
 .bar { display: flex; gap: 8px; align-items: center; padding: 8px; }
 .title h1 { flex: 1; min-width: 0; font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tabs { display: flex; overflow-x: auto; border-bottom: 1px solid var(--line); }
+.tabs { display: flex; overflow-x: auto; scrollbar-width: none; border-bottom: 1px solid var(--line); }
 .tabs button { flex: 1 0 auto; padding: 8px 10px; border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; color: var(--muted); }
 .tabs [aria-current=true] { color: var(--text); border-color: var(--gold); font-weight: 600; }
 .left, .right, .right > div, .chat, .preview, .files { min-height: 0; min-width: 0; height: 100%; }
@@ -2252,6 +2559,8 @@ progress { width: 100%; height: 10px; accent-color: var(--gold); }
 .as small { color: var(--muted); }
 .data select { flex: 1 1 180px; width: auto; }
 .data .inbox .row { margin: 10px 0; }
+.tabs::-webkit-scrollbar { display: none; }
+.update { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
 VERIXO_FILE
 OUT=$(mktemp -d)
 cd "$REPO"
@@ -2265,7 +2574,7 @@ cp "$REPO/src/engine.mjs" "$REPO/server/engine.mjs"; cp "$REPO/src/engine.mjs" "
 cp "$REPO/server/index.js" "$BACK/server.js"
 node --check "$BACK/server.js"
 restart
-healthy '"version":"1.5"'
+healthy '"version":"1.6"'
 
 if ! grep -qF "*.$DOMAIN" "$CADDY"; then
   say "Setting up addresses for published sites"
@@ -2286,7 +2595,7 @@ rm -rf "$WEB"; cp -a "$OUT/dist" "$WEB"; rm -rf "$OUT"
 trap - ERR
 echo "$B" > "$SAFE/latest"
 
-say "DONE. Verixo 1.5 is live."
+say "DONE. Verixo 1.6 is live."
 CODE=$(grep '^VERIXO_INVITE_CODE=' "$BACK/.env" | cut -d= -f2 || true)
 if [ -n "$CODE" ]; then echo "Sign-ups are open with this invite code (keep it private):  $CODE"; else echo "Sign-ups are closed."; fi
 curl -fsS http://127.0.0.1:3000/api/health | grep -q '"ai":true' || echo "The AI key is not set yet. Run:  bash $REPO/verixo-step1.sh key"
