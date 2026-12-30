@@ -29,7 +29,7 @@ find_service() {
 restart() { if [ "$KIND" = pm2 ]; then pm2 restart "$NAME" >/dev/null; else systemctl restart "$NAME"; fi; }
 healthy() { for _ in $(seq 20); do sleep 1; curl -fsS -m 3 http://127.0.0.1:3000/api/health 2>/dev/null | grep -q "${1:-\"ok\":true}" && return 0; done; return 1; }
 restore() {
-  cp -a "$1/server.js" "$BACK/server.js"
+  cp -a "$1/server.js" "$BACK/server.js"; [ ! -f "$1/engine.mjs" ] || cp -a "$1/engine.mjs" "$BACK/engine.mjs"
   rm -rf "$REPO/src"; cp -a "$1/src" "$REPO/src"
   rm -rf "$WEB"; cp -a "$1/dist" "$WEB"
   if [ -f "$1/Caddyfile" ] && ! cmp -s "$1/Caddyfile" "$CADDY"; then cp "$1/Caddyfile" "$CADDY"; systemctl reload caddy; fi
@@ -120,7 +120,7 @@ fi
 
 say "Backing up"
 B="$SAFE/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$B"; chmod 700 "$SAFE"
-cp -a "$BACK/server.js" "$B/server.js"; cp -a "$REPO/src" "$B/src"; cp -a "$WEB" "$B/dist"; cp "$CADDY" "$B/Caddyfile"
+cp -a "$BACK/server.js" "$B/server.js"; [ ! -f "$BACK/engine.mjs" ] || cp -a "$BACK/engine.mjs" "$B/engine.mjs"; cp -a "$REPO/src" "$B/src"; cp -a "$WEB" "$B/dist"; cp "$CADDY" "$B/Caddyfile"
 CHANGED=0
 failed() { trap - ERR; [ "$CHANGED" = 1 ] && { say "Something failed. Putting everything back."; restore "$B"; }; die "The install did not finish. Your old version is still in place. Send Claude a screenshot."; }
 trap failed ERR
@@ -137,6 +137,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const vm = require('vm');
+const { checkManifest, handle: handleApp, AppError, SDK } = require('./engine.mjs');
 const { AsyncLocalStorage } = require('async_hooks');
 
 // ---------- settings ----------
@@ -165,7 +167,7 @@ const SECURE = process.env.VERIXO_INSECURE_COOKIE !== '1';
 const DOMAIN = (process.env.VERIXO_DOMAIN || 'verixo.dev').toLowerCase();
 const COOKIE = SECURE ? '__Host-vx' : 'vx'; // the __Host- prefix stops published sites from setting it
 const SESSION_MS = 30 * 864e5;
-const MAX_FILES = 200, MAX_FILE = 400000, MAX_PROJECT = 3000000, CONTEXT = 120000, KEEP_VERSIONS = 30;
+const MAX_FILES = 200, MAX_FILE = 400000, MAX_PROJECT = 3000000, CONTEXT = 200000, KEEP_VERSIONS = 30;
 
 // ---------- database ----------
 fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
@@ -193,6 +195,14 @@ CREATE TABLE IF NOT EXISTS resets(token TEXT PRIMARY KEY, user_id INTEGER NOT NU
 CREATE TABLE IF NOT EXISTS plans(project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, goal TEXT NOT NULL, summary TEXT NOT NULL, tasks TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS ai_calls(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, created INTEGER NOT NULL, model TEXT NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS mail_log(id INTEGER PRIMARY KEY, project_id TEXT, created INTEGER NOT NULL);
+`);
+db.exec(`
+CREATE TABLE IF NOT EXISTS app_users(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, email TEXT NOT NULL, name TEXT NOT NULL, pass TEXT NOT NULL, role TEXT NOT NULL, created INTEGER NOT NULL, UNIQUE(project_id, email));
+CREATE TABLE IF NOT EXISTS app_sessions(token TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS app_resets(token TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS app_records(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, collection TEXT NOT NULL, owner TEXT, data TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS app_records_list ON app_records(project_id, collection, created);
+CREATE INDEX IF NOT EXISTS app_sessions_user ON app_sessions(user_id);
 `);
 const hasColumn = (table, name) => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === name);
 if (!hasColumn('users', 'stripe_customer')) db.exec('ALTER TABLE users ADD COLUMN stripe_customer TEXT');
@@ -377,7 +387,7 @@ function planFor(id) {
   return r ? { goal: r.goal, summary: r.summary, note: r.note, tasks: JSON.parse(r.tasks) } : null;
 }
 const view = (p, files = filesOf(p.id)) => ({
-  site: siteOf(p.id, files), plan: planFor(p.id), domain: DOMAIN, unread: unread(p.id),
+  site: siteOf(p.id, files), app: files.some((f) => f.path === 'verixo.json'), plan: planFor(p.id), domain: DOMAIN, unread: unread(p.id),
   unfinished: files.filter((f) => /\.html?$/i.test(f.path) && PLACEHOLDER.test(f.content.replace(/<(style|script|svg)\b[\s\S]*?<\/\1>/gi, '').replace(/<[^>]+>/g, ' '))).map((f) => f.path),
   id: p.id, name: p.name, updated: p.updated, building: building.has(p.id), progress: progressOf(p.id), files,
   messages: all('SELECT id, role, content, created FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 100', p.id).reverse(),
@@ -406,6 +416,7 @@ const SYSTEM = `You are Verixo Dev AI, an expert software builder working on one
 Reply with a single JSON object: {"message": string, "files": [{"path": string, "content": string}], "delete": [string], "title": string, "next": [{"path": string, "brief": string}]}
 Rules:
 - "files" holds only files you create or change, each with its COMPLETE new content. Never abbreviate or leave placeholders.
+- Projects can be real applications with sign-in, roles and a shared database: see "App backend" below. Use it whenever people need accounts, or data must be saved, shared between people or managed. Do not fake these with sample data or localStorage unless asked for a demo.
 - Leave unrelated files alone. Use "delete" only when asked to or when a file is replaced.
 - Unless asked for something else, build websites and browser apps in plain HTML, CSS and JavaScript with index.html as the entry point, relative links, and separate files for css and js.
 - Every page must look professionally designed, never like unstyled HTML. Put the design in one shared stylesheet that you create and that every page links to: a deliberate colour palette and type scale, a header with real navigation, a strong opening section, well-spaced sections and cards, styled buttons and forms, hover and focus states, and a footer.
@@ -418,7 +429,29 @@ Rules:
 - When several new pages are needed, work in two passes so the person sees something quickly. In "files", return only the shared stylesheet, any shared script, and the home page, all finished. List each remaining new page in "next" (at most 8) with a specific brief of its sections and content. Those pages are written straight afterwards using your home page and stylesheet as the pattern, so make the stylesheet cover what they need, such as forms, card grids and page headings. Link to them already, and write "message" as if they are finished.
 - Leave "next" empty for small changes, single pages and questions.
 - If the request needs more than that, build the first complete, working part and list the remaining parts in "message".
-- If the request is only a question, answer in "message" and leave "files" empty.`;
+- If the request is only a question, answer in "message" and leave "files" empty.
+
+App backend
+Verixo runs the backend for you. You describe it in verixo.json and call it from the browser. There is no server code to write and no key to add.
+verixo.json example:
+{"roles":["family","carer","admin"],"managers":["admin"],"signup":{"roles":["family","carer"]},"directory":{"read":["admin"],"emails":["admin"]},
+ "collections":{"bookings":{"fields":{"date":{"type":"date","required":true},"carer":{"type":"user"},"notes":{"type":"longtext"},"status":{"type":"choice","options":["requested","confirmed","declined"],"default":"requested","write":["field:carer","admin"]},"internalNote":{"type":"longtext","read":["admin"],"write":["admin"]}},
+  "read":["owner","field:carer","admin"],"create":["family"],"update":["owner","field:carer","admin"],"delete":["admin"],"unique":[["carer","date"]]}}}
+- "signup.roles" are the roles people may choose when they sign up; the first is the default. Never put a manager role there. Use [] when accounts must not be open to everyone. Managers can change people's roles. The site owner makes the first manager in Verixo, under Data.
+- If a role needs approval, such as a carer who must be checked first, let people sign up with a role like "applicant" that can do very little, and let a manager change it.
+- Field types: text, longtext, number (min, max), boolean, date, datetime, time, email, phone, url, choice (options), list (of text), user (a member id), users (several member ids), ref (with "to": another collection, stores its record id). Options: required, default, label, read, write.
+- Rules are lists of who is allowed: a role, "members" (anyone signed in), "owner" (who created the record), "field:NAME" (the member stored in that user or users field), "public" (anyone, only for read and create), "nobody". Every collection needs read, create, update and delete. Give the least access that works, and never make personal details public. "unique" stops duplicates such as double bookings.
+- Every record also has id, owner, ownerName, created and updated. Never define these. Times are milliseconds.
+In every page that uses the backend, load <script src="/_verixo/sdk.js"></script> before your own script. Functions return promises and reject with an Error whose message can be shown to the person:
+verixo.signUp({name,email,password,role}), verixo.signIn({email,password}), verixo.signOut(), verixo.me() (null, or {id,name,email,role}), verixo.forgotPassword(email), verixo.members(), verixo.setRole(memberId, role)
+verixo.data("bookings").list({where:{status:"requested",date:{gte:"2027-01-01"}},sort:"-date",limit:50,offset:0}) gives {items,total}. Operators: gte, lte, gt, lt, not, in, has, contains. At most 200 items a call; use total for counts.
+.get(id), .create({...}), .update(id,{...}), .remove(id)
+verixo.go("dashboard.html?id=5") moves to another page and verixo.params().get("id") reads the address. Always use these instead of location.href, location.assign, location.replace and location.search, which do not work in Preview.
+- To put data into HTML, always use the tag verixo.html\`<li>\${item.title}</li>\`, which makes values safe, for example list.innerHTML = verixo.html\`\${items.map(i => verixo.html\`<li>\${i.title}</li>\`)}\`. Never put values into innerHTML with an ordinary template.
+- Browser storage such as localStorage is not available in Preview. Avoid it, or wrap it in try and catch.
+- Build the whole experience: sign up, sign in, sign out, forgotten password, a page for each role, creating, editing and deleting with confirmation, search or filters for long lists, and clear loading, empty and error states. Send people to sign in when verixo.me() is null. Hiding a button is not security, so the rules in verixo.json must enforce every limit.
+- Put verixo.json in the first pass with every collection that the remaining pages need. Keep existing fields when changing it, because live records use them.
+- The backend cannot yet store uploaded files, take card payments, send custom emails, run scheduled jobs or call other services. Say so plainly in "message" if the request needs them. If an app will hold health, child, safeguarding or financial details, say in "message" that it needs a security review and legal advice before real use.`;
 
 const building = new Map();
 const progressOf = (id) => { const b = building.get(id); return b ? { stage: b.stage, task: b.task, stopping: !!b.stop, seconds: Math.round((Date.now() - b.started) / 1000), files: [...b.files].map(([path, done]) => ({ path, done })) } : null; };
@@ -433,15 +466,17 @@ function takeCredit(userId) {
   const day = today();
   return () => run('UPDATE usage SET n = MAX(0, n - 1) WHERE day = ? AND user_id = ?', day, userId);
 }
+const PICK_SCHEMA = { name: 'files', strict: true, schema: { type: 'object', additionalProperties: false, required: ['files'], properties: { files: { type: 'array', items: { type: 'string' } } } } };
 const PLAN_SCHEMA = { name: 'plan', strict: true, schema: { type: 'object', additionalProperties: false, required: ['title', 'summary', 'tasks'], properties: {
   title: { type: 'string' }, summary: { type: 'string' },
   tasks: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['title', 'detail'], properties: { title: { type: 'string' }, detail: { type: 'string' } } } },
 } } };
 const PLANNER = `You are the planner for Verixo Dev AI. Turn a goal into a short ordered list of build tasks for one project.
-Verixo builds websites and browser apps from HTML, CSS and JavaScript files, publishes them, and delivers contact form messages to the owner. A browser app can keep data on the visitor's own device. Verixo cannot yet build server code, shared databases, user accounts, card payments, native mobile apps or connections that need secret keys.
+Verixo builds websites and full web applications from HTML, CSS and JavaScript files with a built-in backend: accounts, sign-in, roles, and a shared database with rules about who can read, create, change and delete each kind of record. It publishes them and delivers contact form messages to the owner. Verixo cannot yet store uploaded files, take card payments, send custom emails, run scheduled jobs, call outside services or build native mobile apps.
 Rules:
-- 2 to 10 tasks. Each is one build that produces something visible and working, in an order where later tasks rely on earlier ones.
-- The first task builds the shared design, navigation and home page. Later tasks add or extend pages and features. Finish with a task that checks consistency, wording and phone layout across the project.
+- 2 to 15 tasks. Each is one build that produces something visible and working, in an order where later tasks rely on earlier ones.
+- If the project needs accounts or saved data, the first task defines verixo.json with all roles, collections and access rules for the whole project, together with the shared design, navigation, home page, sign up and sign in. Then build one complete workflow per task, such as requesting a booking and seeing your own bookings, or the manager's dashboard. In each "detail", name the role, the collections and the rules that matter.
+- Otherwise the first task builds the shared design, navigation and home page. Later tasks add or extend pages and features. Finish with a task that checks consistency, wording and phone layout across the project.
 - "title" is under 8 words. "detail" is 2 to 5 plain sentences saying exactly what to build, with the content, behaviour and edge cases that matter.
 - If files already exist, plan only the work that remains.
 - "summary" is 1 to 3 plain sentences saying what the finished project will be. If the goal needs something Verixo cannot build yet, say clearly which parts are left out or simulated, and plan the useful parts it can build.
@@ -520,8 +555,28 @@ async function callAI(messages, onFile) {
     next: list(out.next).slice(0, 8).map((n) => ({ path: cleanPath(n && n.path), brief: String(n.brief || '').slice(0, 3000) })) };
 }
 // Finds pages without any design and links to files that do not exist.
+function appProblems(map, changed) {
+  const found = [], source = map.get('verixo.json');
+  let manifest = null;
+  if (source !== undefined) { const r = checkManifest(source); found.push(...r.errors); manifest = r.manifest; }
+  for (const file of changed) {
+    const body = map.get(file);
+    if (body === undefined || !/\.(html?|js|mjs)$/i.test(file)) continue;
+    const html = /\.html?$/i.test(file);
+    const scripts = html ? [...body.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)].filter((m) => !/\bsrc\s*=/i.test(m[1]) && !/\btype\s*=\s*["']?(?!text\/javascript|module|application\/javascript)/i.test(m[1])).map((m) => ({ code: m[2], module: /type\s*=\s*["']?module/i.test(m[1]) })) : [{ code: body, module: /\.mjs$/i.test(file) || /^\s*(?:import|export)\b/m.test(body) }];
+    for (const { code, module } of scripts) {
+      if (!module) { try { new vm.Script(code); } catch (e) { found.push(`${file} has a JavaScript error: ${String(e.message).slice(0, 160)}.`); } }
+      if (/(?:innerHTML|outerHTML)\s*\+?=\s*`[^`]*\$\{|insertAdjacentHTML\([^,`]*,\s*`[^`]*\$\{/.test(code)) found.push(`${file} puts values into HTML with an ordinary template, which is unsafe. Use the verixo.html tag.`);
+      if (/\bverixo\.\w/.test(code) && /\blocation\s*(?:\.href)?\s*=[^=]|\blocation\.(?:assign|replace)\(|\blocation\.search\b/.test(code)) found.push(`${file} uses location to move or read the address. Use verixo.go() and verixo.params().`);
+      for (const m of code.matchAll(/verixo\.data\(\s*["'`]([\w-]+)["'`]\s*\)/g)) if (!manifest || !Object.hasOwn(manifest.collections, m[1])) found.push(`${file} uses the collection ${m[1]}, which verixo.json does not define.`);
+    }
+    if (html && scripts.some((x) => /\bverixo\.\w/.test(x.code)) && !/_verixo\/sdk\.js/.test(body)) found.push(`${file} uses verixo but does not load /_verixo/sdk.js.`);
+  }
+  return found;
+}
 function problems(map, changed) {
-  const found = [];
+  changed = [...changed];
+  const found = appProblems(map, changed);
   const local = (from, ref) => {
     const clean = ref.split(/[?#]/)[0];
     if (!clean || /^[a-z][a-z0-9+.-]*:|^\/\//i.test(ref) || /[{}$<>]/.test(ref)) return '';
@@ -536,7 +591,7 @@ function problems(map, changed) {
     if (!html && !css) continue;
     const markup = html ? body.replace(/<script\b(?![^>]*\bsrc=)[\s\S]*?<\/script>/gi, '') : body;
     const refs = html ? [...markup.matchAll(/<(?:a|link|script|img|source|iframe)\b[^>]*?\b(?:href|src)\s*=\s*["']([^"']+)["']/gi)] : [...body.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/gi)];
-    for (const m of refs) { const to = local(file, m[1].trim()); if (to && !map.has(to)) found.push(`${file} links to ${to}, which does not exist.`); }
+    for (const m of refs) { const to = local(file, m[1].trim()); if (to && !to.startsWith('_verixo/') && !map.has(to)) found.push(`${file} links to ${to}, which does not exist.`); }
     if (html && !/<style\b/i.test(markup) && !/<link\b[^>]*stylesheet/i.test(markup)) found.push(`${file} has no stylesheet, so it looks unstyled.`);
   }
   return [...new Set(found)].slice(0, 30);
@@ -544,7 +599,18 @@ function problems(map, changed) {
 // Builds in passes and saves each finished file at once, so the preview fills in as it goes.
 async function runBuild(p, prompt, job) {
   let room = CONTEXT;
-  const shown = [], hidden = [], current = filesOf(p.id);
+  const shown = [], hidden = [];
+  let current = filesOf(p.id);
+  if (current.reduce((n, f) => n + f.content.length, 0) > CONTEXT) {
+    // Too big to send whole: first ask which files matter, then put those at the front.
+    job.stage = 'reading';
+    const picked = await askJson([{ role: 'system', content: 'You choose which files of a project a developer must read in full to do a request safely: files to change, files they depend on, the shared stylesheet, shared scripts and verixo.json. Return their exact paths, most important first.' },
+      { role: 'user', content: `Files:\n${current.map((f) => `${f.path} (${f.content.length}) ${f.content.replace(/\s+/g, ' ').slice(0, 160)}`).join('\n')}\n\nRequest: ${prompt}` }], PICK_SCHEMA);
+    const order = ['verixo.json', ...(Array.isArray(picked.files) ? picked.files : [])];
+    const rank = (f) => { const i = order.indexOf(f.path); return i < 0 ? order.length : i; };
+    current = current.sort((a, b) => rank(a) - rank(b));
+    job.stage = 'start';
+  }
   for (const f of current) {
     if (f.content.length <= room) { room -= f.content.length; shown.push(f); } else hidden.push(f.path);
   }
@@ -552,7 +618,7 @@ async function runBuild(p, prompt, job) {
     .map((m) => ({ role: m.role, content: m.content.slice(0, 4000) }));
   const head = `Today is ${today()}.\nProject: ${p.name}\n`;
   const state = head + `Current files (JSON):\n${JSON.stringify(shown)}` +
-    (hidden.length ? `\nThese files exist but were too large to show. Do not overwrite them: ${hidden.join(', ')}` : '');
+    (hidden.length ? `\nThese files also exist but are not shown. Do not overwrite them: ${hidden.join(', ')}` : '');
   const seen = (path) => { if (!job.files.get(path)) job.files.set(path, false); };
   const changed = new Set();
   const save = (files, remove = []) => {
@@ -579,7 +645,11 @@ async function runBuild(p, prompt, job) {
   if (next.length) {
     job.stage = 'pages';
     next.forEach((n) => seen(n.path));
-    const pattern = JSON.stringify(out.files.length ? out.files : shown);
+    // Every page writer sees the new files plus the app settings, shared styles and shared scripts.
+    const saved = filesOf(p.id), pages = saved.filter((f) => /\.html?$/i.test(f.path));
+    let space = 120000;
+    const pattern = JSON.stringify([...saved.filter((f) => f.path === 'verixo.json'), ...saved.filter((f) => made.has(f.path) && f.path !== 'verixo.json'), ...saved.filter((f) => !made.has(f.path) && /\.(css|js)$/i.test(f.path)), ...(out.files.some((f) => /\.html?$/i.test(f.path)) ? [] : pages.slice(0, 1))]
+      .filter((f) => (space -= f.content.length) > 0));
     const site = next.map((n) => n.path).join(', ');
     const failed = [];
     await Promise.all(next.map(async (n) => {
@@ -598,16 +668,17 @@ async function runBuild(p, prompt, job) {
   const now = () => new Map(filesOf(p.id).map((f) => [f.path, f.content]));
   const check = () => problems(now(), changed).filter((x) => ![...job.failed].some((f) => x.includes(`links to ${f},`)));
   let bad = check();
-  if (bad.length) {
+  for (let round = 0; round < 2 && bad.length; round++) {
     job.stage = 'fixing';
     try {
-      const files = now(), parts = [...changed].map((path) => ({ path, content: files.get(path) }));
+      const files = now(), names = new Set([...changed, ...(files.has('verixo.json') ? ['verixo.json'] : [])]);
+      const parts = [...names].filter((path) => files.has(path) && !hidden.includes(path)).map((path) => ({ path, content: files.get(path) }));
       const fix = await callAI([{ role: 'system', content: SYSTEM }, { role: 'user', content: `${head}The original request: ${prompt}\n\nFiles you just wrote (JSON):\n${JSON.stringify(parts)}\n\nAn automatic check found these problems in your work:\n- ${bad.join('\n- ')}\nFix all of them. Return only the files you add or change, each complete, with "next" empty.` }], seen);
       save(fix.files);
       bad = check();
-    } catch (e) { console.error('Repair failed:', e.message); }
-    if (bad.length) message += '\n\nStill to fix:\n- ' + bad.slice(0, 5).join('\n- ');
+    } catch (e) { console.error('Repair failed:', e.message); break; }
   }
+  if (bad.length) message += '\n\nStill to fix:\n- ' + bad.slice(0, 5).join('\n- ');
   return message;
 }
 
@@ -674,7 +745,7 @@ function zip(files) {
 
 // ---------- routes ----------
 const routes = {
-  'GET health': () => ({ ok: true, version: '1.4', email: mailReady(), payments: billing().ready, model: MODEL, ai: !!process.env.OPENAI_API_KEY }),
+  'GET health': () => ({ ok: true, version: '1.5', email: mailReady(), payments: billing().ready, model: MODEL, ai: !!process.env.OPENAI_API_KEY }),
   'POST signup': async ({ req, res, body }) => {
     throttle(req);
     const code = process.env.VERIXO_INVITE_CODE;
@@ -818,6 +889,11 @@ const routes = {
     if (RESERVED.test(slug)) throw new Fail(400, 'That address is reserved. Please choose another.');
     const files = filesOf(p.id);
     if (!files.some((f) => /\.html?$/i.test(f.path))) throw new Fail(400, 'Build a page before you publish.');
+    const manifestFile = files.find((f) => f.path === 'verixo.json');
+    if (manifestFile) {
+      const { errors } = checkManifest(manifestFile.content);
+      if (errors.length) throw new Fail(400, 'The app settings in verixo.json need fixing first: ' + errors[0]);
+    }
     const plan = planOf(p.user_id);
     if (!get('SELECT 1 x FROM sites WHERE project_id = ?', p.id) && get('SELECT COUNT(*) n FROM sites s JOIN projects p ON p.id = s.project_id WHERE p.user_id = ?', p.user_id).n >= SITE_LIMITS[plan]) {
       throw new Fail(403, plan === 'free' ? 'The free plan includes 1 live site. Unpublish it or upgrade on your account page.' : 'You have reached the number of live sites in your plan.');
@@ -860,7 +936,7 @@ const routes = {
       try {
         const files = filesOf(p.id);
         const out = await askJson([{ role: 'system', content: PLANNER }, { role: 'user', content: `Today is ${today()}.\nProject: ${p.name}\nExisting files: ${files.map((f) => `${f.path} (${f.content.length} characters)`).join(', ') || 'none'}\n\nGoal: ${goal}` }], PLAN_SCHEMA);
-        const tasks = (Array.isArray(out.tasks) ? out.tasks : []).slice(0, 12).map((t) => ({ title: String(t.title || '').trim().slice(0, 120), detail: String(t.detail || '').trim().slice(0, 3000), done: false })).filter((t) => t.title);
+        const tasks = (Array.isArray(out.tasks) ? out.tasks : []).slice(0, 16).map((t) => ({ title: String(t.title || '').trim().slice(0, 120), detail: String(t.detail || '').trim().slice(0, 3000), done: false })).filter((t) => t.title);
         if (!tasks.length) throw new Fail(502, 'The AI did not return a plan. Please try again.');
         run('INSERT INTO plans VALUES(?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET goal = excluded.goal, summary = excluded.summary, tasks = excluded.tasks, note = excluded.note, created = excluded.created', p.id, goal, String(out.summary || '').slice(0, 2000), JSON.stringify(tasks), '', Date.now());
         const title = String(out.title || '').trim().slice(0, 60);
@@ -894,6 +970,27 @@ const routes = {
     inBackground(p, u.id, () => runPlan(p, u.id, body.only === true, refund));
     return { project: view(project()), me: profile(u) };
   },
+  // The project owner's view of a live app's members and records.
+  'GET projects/:id/app': ({ project }) => {
+    const p = project(), file = filesOf(p.id).find((f) => f.path === 'verixo.json');
+    if (!file) throw new Fail(404, 'This project has no app backend.');
+    const { errors, manifest } = checkManifest(file.content);
+    if (!manifest) return { errors, roles: [], collections: [], members: [] };
+    return { errors, roles: manifest.roles, managers: manifest.managers, members: appStore(p.id).users(),
+      collections: Object.entries(manifest.collections).map(([name, c]) => ({ name, fields: Object.entries(c.fields).map(([key, f]) => ({ key, type: f.type })), count: get('SELECT COUNT(*) n FROM app_records WHERE project_id = ? AND collection = ?', p.id, name).n })) };
+  },
+  'GET projects/:id/records': ({ project, query }) => {
+    const p = project(), c = String(query.get('collection') || '');
+    return all('SELECT r.*, u.name owner_name FROM app_records r LEFT JOIN app_users u ON u.id = r.owner WHERE r.project_id = ? AND r.collection = ? ORDER BY r.created DESC LIMIT 5000', p.id, c).map((r) => ({ id: r.id, owner: r.owner_name, created: r.created, updated: r.updated, data: JSON.parse(r.data) }));
+  },
+  'DELETE projects/:id/records': ({ project, body }) => { run('DELETE FROM app_records WHERE id = ? AND project_id = ?', String(body.id), project().id); return { ok: true }; },
+  'PATCH projects/:id/member': ({ project, body }) => {
+    const p = project(), { manifest } = checkManifest((filesOf(p.id).find((f) => f.path === 'verixo.json') || {}).content || '');
+    if (!manifest || !manifest.roles.includes(body.role)) throw new Fail(400, 'Unknown role.');
+    run('UPDATE app_users SET role = ? WHERE id = ? AND project_id = ?', body.role, String(body.id), p.id);
+    return { ok: true };
+  },
+  'DELETE projects/:id/member': ({ project, body }) => { run('DELETE FROM app_users WHERE id = ? AND project_id = ?', String(body.id), project().id); return { ok: true }; },
   'POST projects/:id/plan-stop': ({ project }) => { const p = project(), job = building.get(p.id); if (job) job.stop = true; return view(project()); },
 };
 function idle(p) { if (building.has(p.id)) throw new Fail(409, 'Verixo is still building this project. Please wait.'); }
@@ -908,27 +1005,168 @@ function findSite(slug) {
   if (live.has(slug)) return live.get(slug);
   const row = get('SELECT project_id, files FROM sites WHERE slug = ?', slug);
   if (!row) return null;
-  const site = { id: row.project_id, files: new Map(JSON.parse(row.files).map((f) => [f.path, f.content])) };
+  const site = { id: row.project_id, slug, files: new Map(JSON.parse(row.files).map((f) => [f.path, f.content])) };
+  if (site.files.has('verixo.json')) { const r = checkManifest(site.files.get('verixo.json')); if (!r.errors.length) site.app = r.manifest; site.files.delete('verixo.json'); }
   if (live.size > 100) live.clear();
   live.set(slug, site);
   return site;
 }
+// ---------- apps on published sites ----------
+const MAX_MEMBERS = 5000, MAX_RECORDS = 50000;
+const APP_COOKIE = SECURE ? '__Host-vxa' : 'vxa';
+const memberOf = (u) => u && { id: u.id, name: u.name, email: u.email, role: u.role, created: u.created };
+function appStore(projectId) {
+  const row = (r) => r && { id: r.id, owner: r.owner, created: r.created, updated: r.updated, data: JSON.parse(r.data) };
+  const cache = new Map();
+  return {
+    user: (id) => { if (!cache.has(id)) cache.set(id, memberOf(get('SELECT * FROM app_users WHERE id = ? AND project_id = ?', id, projectId))); return cache.get(id); },
+    users: () => all('SELECT * FROM app_users WHERE project_id = ? ORDER BY created DESC', projectId).map(memberOf),
+    setRole: (id, role) => run('UPDATE app_users SET role = ? WHERE id = ? AND project_id = ?', role, id, projectId),
+    list: (c) => all('SELECT * FROM app_records WHERE project_id = ? AND collection = ?', projectId, c).map(row),
+    get: (c, id) => row(get('SELECT * FROM app_records WHERE id = ? AND project_id = ? AND collection = ?', id, projectId, c)),
+    insert: (c, owner, data) => {
+      const json = JSON.stringify(data), now = Date.now(), id = crypto.randomUUID();
+      if (json.length > 60000) throw new Fail(413, 'That is too much text for one record.');
+      if (get('SELECT COUNT(*) n FROM app_records WHERE project_id = ?', projectId).n >= MAX_RECORDS) throw new Fail(507, 'This app has reached its storage limit.');
+      run('INSERT INTO app_records VALUES(?,?,?,?,?,?,?)', id, projectId, c, owner, json, now, now);
+      return { id, owner, created: now, updated: now, data };
+    },
+    update: (c, id, data) => {
+      const json = JSON.stringify(data);
+      if (json.length > 60000) throw new Fail(413, 'That is too much text for one record.');
+      run('UPDATE app_records SET data = ?, updated = ? WHERE id = ? AND project_id = ? AND collection = ?', json, Date.now(), id, projectId, c);
+      return row(get('SELECT * FROM app_records WHERE id = ?', id));
+    },
+    remove: (c, id) => run('DELETE FROM app_records WHERE id = ? AND project_id = ? AND collection = ?', id, projectId, c),
+  };
+}
+const appHits = new Map();
+setInterval(() => appHits.clear(), 10 * 60000).unref();
+function limitApp(kind, slug, req, max) {
+  const key = `${kind} ${slug} ${ipOf(req)}`, n = (appHits.get(key) || 0) + 1;
+  appHits.set(key, n);
+  if (n > max) throw new Fail(429, 'Too many requests. Please wait a few minutes and try again.');
+}
+const appToken = (req) => (new RegExp(`(?:^|;\\s*)${APP_COOKIE}=([a-f0-9]{64})`).exec(req.headers.cookie || '') || [])[1];
+const appCookie = (v, age) => ({ 'Set-Cookie': `${APP_COOKIE}=${v}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${SECURE ? '; Secure' : ''}` });
+function appSession(userId) {
+  run('DELETE FROM app_sessions WHERE expires < ?', Date.now());
+  const t = crypto.randomBytes(32).toString('hex');
+  run('INSERT INTO app_sessions VALUES(?,?,?)', sha(t), userId, Date.now() + SESSION_MS);
+  return appCookie(t, SESSION_MS / 1000);
+}
+const mainPage = (site) => { for (const f of ['signin.html', 'sign-in.html', 'login.html']) if (site.files.has(f)) return '/' + f; return '/'; };
+async function appApi(req, site, parts) {
+  const m = site.app;
+  if (!m) throw new Fail(404, 'This site has no app backend.');
+  let body = {};
+  if (req.method === 'GET') {
+    const q = new URLSearchParams(req.url.split('?')[1] || '').get('q');
+    if (q) { try { body = JSON.parse(q); } catch { throw new Fail(400, 'Invalid request.'); } if (!body || typeof body !== 'object') throw new Fail(400, 'Invalid request.'); }
+  } else {
+    if (!/^application\/json/.test(req.headers['content-type'] || '')) throw new Fail(415, 'Invalid request.');
+    if (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin') throw new Fail(403, 'Request blocked.');
+    limitApp('write', site.slug, req, 300);
+    body = await readBody(req);
+  }
+  const t = appToken(req);
+  const user = (t && memberOf(get('SELECT u.* FROM app_sessions s JOIN app_users u ON u.id = s.user_id WHERE s.token = ? AND s.expires > ? AND u.project_id = ?', sha(t), Date.now(), site.id))) || null;
+  const pub = (u) => u && { id: u.id, name: u.name, email: u.email, role: u.role };
+  switch (`${req.method} ${parts.join('/')}`) {
+    case 'GET me': return { data: { user: pub(user) } };
+    case 'POST signup': {
+      limitApp('signup', site.slug, req, 10);
+      if (!m.signup.roles.length) throw new Fail(403, 'Sign-up is not open on this site.');
+      const role = body.role === undefined || body.role === '' ? m.signup.roles[0] : body.role;
+      if (!m.signup.roles.includes(role)) throw new Fail(400, 'Please choose a valid account type.');
+      const name = text(body.name, 80, 'Name'), email = text(body.email, 200, 'Email').toLowerCase(), pw = String(body.password || '');
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Fail(400, 'Please enter a valid email.');
+      if (pw.length < 10 || pw.length > 200) throw new Fail(400, 'Use a password of at least 10 characters.');
+      if (get('SELECT COUNT(*) n FROM app_users WHERE project_id = ?', site.id).n >= MAX_MEMBERS) throw new Fail(507, 'This site cannot take more members at the moment.');
+      const hash = await hashPass(pw);
+      if (get('SELECT 1 x FROM app_users WHERE project_id = ? AND email = ?', site.id, email)) throw new Fail(409, 'That email already has an account. Please sign in.');
+      const u = { id: crypto.randomUUID(), name, email, role };
+      run('INSERT INTO app_users VALUES(?,?,?,?,?,?,?)', u.id, site.id, email, name, hash, role, Date.now());
+      return { data: { user: u }, headers: appSession(u.id) };
+    }
+    case 'POST login': {
+      limitApp('login', site.slug, req, 20);
+      const u = get('SELECT * FROM app_users WHERE project_id = ? AND email = ?', site.id, String(body.email || '').trim().toLowerCase());
+      const ok = await checkPass(String(body.password || '').slice(0, 200), u ? u.pass : await DUMMY);
+      if (!u || !ok) throw new Fail(401, 'Wrong email or password.');
+      return { data: { user: pub(u) }, headers: appSession(u.id) };
+    }
+    case 'POST logout': if (t) run('DELETE FROM app_sessions WHERE token = ?', sha(t)); return { data: { ok: true }, headers: appCookie('', 0) };
+    case 'POST forgot': {
+      limitApp('forgot', site.slug, req, 5);
+      if (!mailReady()) throw new Fail(503, 'Password reset by email is not available yet. Please contact the site owner.');
+      const u = get('SELECT * FROM app_users WHERE project_id = ? AND email = ?', site.id, String(body.email || '').trim().toLowerCase());
+      if (u && get('SELECT COUNT(*) n FROM app_resets WHERE user_id = ? AND expires > ?', u.id, Date.now()).n < 3) {
+        const token = crypto.randomBytes(32).toString('hex');
+        run('DELETE FROM app_resets WHERE expires < ?', Date.now());
+        run('INSERT INTO app_resets VALUES(?,?,?)', sha(token), u.id, Date.now() + 36e5);
+        sendMail(u.email, `Reset your password for ${site.slug}.${DOMAIN}`, `Hello ${u.name},\n\nOpen this link to choose a new password. It works once and expires in 1 hour.\n\n${siteUrl(site.slug)}/_verixo/reset#${token}\n\nIf you did not ask for this, ignore this email.`).catch((e) => console.error('Reset email failed:', e.message));
+      }
+      return { data: { ok: true } };
+    }
+    case 'POST reset': {
+      limitApp('reset', site.slug, req, 20);
+      const pw = String(body.password || '');
+      if (pw.length < 10 || pw.length > 200) throw new Fail(400, 'Use a password of at least 10 characters.');
+      const hash = await hashPass(pw);
+      const id = tx(() => {
+        const r = get('SELECT r.user_id FROM app_resets r JOIN app_users u ON u.id = r.user_id WHERE r.token = ? AND r.expires > ? AND u.project_id = ?', sha(body.token), Date.now(), site.id);
+        if (!r) throw new Fail(400, 'This link has expired or was already used. Ask for a new one.');
+        run('DELETE FROM app_resets WHERE user_id = ?', r.user_id); run('DELETE FROM app_sessions WHERE user_id = ?', r.user_id);
+        run('UPDATE app_users SET pass = ? WHERE id = ?', hash, r.user_id);
+        return r.user_id;
+      });
+      return { data: { next: mainPage(site) }, headers: appSession(id) };
+    }
+    default: return { data: handleApp(appStore(site.id), m, user, req.method, parts, body) };
+  }
+}
+const RESET_PAGE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Choose a new password</title><style>body{font:18px/1.5 system-ui;max-width:24rem;margin:12vh auto;padding:0 24px;color:#1b2433}label,input,button{display:block;width:100%;box-sizing:border-box;font:inherit}input,button{padding:12px;margin:8px 0 16px;border:1px solid #8a94a6;border-radius:8px}button{background:#14233d;color:#fff;font-weight:600}</style><h1>Choose a new password</h1><form><label>New password, at least 10 characters<input type="password" minlength="10" required autocomplete="new-password"></label><button>Save and sign in</button><p role="status"></p></form><script>var f=document.querySelector('form'),o=document.querySelector('p'),t=location.hash.slice(1);history.replaceState(null,'',location.pathname);f.onsubmit=function(e){e.preventDefault();o.textContent='Saving…';fetch('/_verixo/api/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:t,password:f.querySelector('input').value})}).then(function(r){return r.json().then(function(d){if(!r.ok)throw Error(d.error);location.replace(d.next)})}).catch(function(x){o.textContent=x.message})}</script></html>`;
 const FORM_SCRIPT = `<script>addEventListener('submit',function(e){var f=e.target;if(!f.matches||!f.matches('form[data-verixo-form]'))return;e.preventDefault();var b=f.querySelector('[type=submit],button:not([type])'),o=f.querySelector('[data-verixo-status]'),d={};if(!o){o=document.createElement('p');o.setAttribute('data-verixo-status','');o.setAttribute('role','status');f.append(o)}new FormData(f).forEach(function(v,k){if(typeof v==='string')d[k]=d[k]?d[k]+', '+v:v});if(b)b.disabled=true;o.textContent='Sending…';fetch('/_verixo/form',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fields:d,page:location.pathname})}).then(function(r){return r.json().then(function(j){if(!r.ok)throw Error(j.error);o.textContent='Thank you. Your message has been sent.';f.reset()})}).catch(function(x){o.textContent=x&&x.message&&!/fetch|JSON/i.test(x.message)?x.message:'Your message could not be sent. Please try again.'}).finally(function(){if(b)b.disabled=false})})</script>`;
 const formHits = new Map();
 // A plan that was running when the server restarted is shown as paused.
 run("UPDATE plans SET note = 'Paused. Continue whenever you are ready.' WHERE note = '' AND tasks LIKE '%\"done\":true%' AND tasks LIKE '%\"done\":false%'");
+// One copy of the database a day, keeping the last 7.
+function backup() {
+  const dir = path.join(DATA, 'backups'), file = path.join(dir, `verixo-${today()}.db`);
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!fs.existsSync(file)) { run('VACUUM INTO ?', file); fs.chmodSync(file, 0o600); }
+    for (const old of fs.readdirSync(dir).filter((f) => /^verixo-\d{4}-\d\d-\d\d\.db$/.test(f)).sort().slice(0, -7)) fs.unlinkSync(path.join(dir, old));
+  } catch (e) { console.error('Backup failed:', e.message); }
+}
+setTimeout(backup, 5000).unref();
+setInterval(backup, 6 * 36e5).unref();
 run('DELETE FROM mail_log WHERE created < ?', Date.now() - 2 * 864e5);
 setInterval(() => formHits.clear(), 10 * 60000).unref();
 async function serveSite(req, res, slug) {
+  const site = findSite(slug);
   const reply = (status, type, content, extra = {}) => {
-    res.writeHead(status, { 'Content-Type': type + '; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'Cache-Control': 'no-cache', ...extra });
+    res.writeHead(status, { 'Content-Type': type + '; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'Cache-Control': 'no-cache', ...(site && site.app ? { 'X-Frame-Options': 'SAMEORIGIN' } : {}), ...extra });
     res.end(req.method === 'HEAD' ? undefined : content);
   };
   const note = (title, words) => `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><body style="font:18px/1.6 system-ui;max-width:32rem;margin:20vh auto;padding:0 24px"><h1>${title}</h1><p>${words}</p>`;
-  const site = findSite(slug);
   if (!site) return reply(404, 'text/html', note('Nothing here yet', 'No site is published at this address.'));
   let path_;
   try { path_ = decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, ''); } catch { return reply(400, 'text/plain', 'Bad request'); }
+  if (path_ === '_verixo/sdk.js') return reply(200, 'text/javascript', SDK);
+  if (path_ === '_verixo/reset' && site.app) return reply(200, 'text/html', RESET_PAGE, { 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY' });
+  if (path_.startsWith('_verixo/api/')) {
+    const json = (status, data, extra) => reply(status, 'application/json', JSON.stringify(data), { 'Cache-Control': 'no-store', ...extra });
+    try {
+      const { data, headers } = await appApi(req, site, path_.slice(12).split('/').filter(Boolean));
+      return json(200, data, headers);
+    } catch (e) {
+      const known = e instanceof Fail || e instanceof AppError;
+      if (!known) console.error(e);
+      return json(known ? e.status : 500, { error: known ? e.message : 'Something went wrong. Please try again.' });
+    }
+  }
   if (path_ === '_verixo/form') {
     const json = (status, data) => reply(status, 'application/json', JSON.stringify(data), { 'Cache-Control': 'no-store' });
     try {
@@ -1008,6 +1246,7 @@ ReactDOM.createRoot(document.getElementById('root')).render(<App />)
 VERIXO_FILE
 cat > "$REPO/src/App.jsx" <<'VERIXO_FILE'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { createPreviewApp } from './previewApp.js'
 import { buildPage, entryPage, resolvePath } from './preview.js'
 
 async function api(method, path, body) {
@@ -1178,7 +1417,7 @@ function Projects({ me, onOpen, onFail }) {
       </>}
       <form className="panel start" onSubmit={(e) => { e.preventDefault(); start('build') }}>
         <label><span className="ask-title">{list.length ? 'Start a new project' : 'What do you want to build?'}</span>
-          <textarea ref={box} rows={4} maxLength={8000} required value={text} onChange={(e) => setText(e.target.value)} placeholder="For example: a website for a bakery in Leeds, with a menu, opening hours and a contact form" /></label>
+          <textarea ref={box} rows={4} maxLength={8000} required value={text} onChange={(e) => setText(e.target.value)} placeholder="For example: a booking system for a hair salon, where customers sign in, choose a time and the owner manages every booking" /></label>
         <button className="primary" disabled={busy || !text.trim()}>{busy ? 'Starting…' : 'Create and build'}</button>
         <button type="button" disabled={busy || !text.trim()} onClick={() => start('plan')}>Plan a larger project first</button>
         <small>{list.length > 0 && 'To change something you already have, open it above. '}{Math.max(0, me.limit - me.used)} of {me.limit} AI builds left this month.</small>
@@ -1234,7 +1473,7 @@ function Publish({ project, me, busy, act, onFail }) {
   )
 }
 
-const STAGES = { planning: 'Making a plan', start: 'Designing and writing the first files', pages: 'Writing the other pages, all at once', fixing: 'Checking and fixing' }
+const STAGES = { planning: 'Making a plan', reading: 'Reading your project', start: 'Designing and writing the first files', pages: 'Writing the other pages, all at once', fixing: 'Checking and fixing' }
 function Progress({ project, onPreview }) {
   const p = project.progress
   const ready = p && p.files.some((f) => f.done && /\.html?$/i.test(f.path))
@@ -1314,31 +1553,109 @@ function Chat({ project, busy, act, onBuild, onRun, onPreview }) {
   )
 }
 
+const title = (s) => s.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase())
+
 function Preview({ files }) {
-  const [page, setPage] = useState('')
+  const [at, setAt] = useState({ page: '', query: '' })
+  const [turn, setTurn] = useState(0)
   const frame = useRef(null)
-  const current = files.some((f) => f.path === page) ? page : entryPage(files)
-  const html = useMemo(() => buildPage(files, current), [files, current])
+  const app = useRef(null)
+  if (!app.current) app.current = createPreviewApp()
+  const source = files.find((f) => f.path === 'verixo.json')?.content
+  const manifest = useMemo(() => app.current.load(source), [source])
+  const [role, setRole] = useState('')
+  const current = files.some((f) => f.path === at.page) ? at.page : entryPage(files)
+  const html = useMemo(() => buildPage(files, current, at.query), [files, current, at.query])
   const pages = files.filter((f) => /\.html?$/i.test(f.path))
   useEffect(() => {
-    const open = (e) => {
-      if (e.source !== frame.current?.contentWindow || e.data?.verixo !== 'open') return
-      const to = resolvePath(current, String(e.data.href))
-      const hit = files.find((f) => f.path === to || f.path === (to ? to + '/' : '') + 'index.html')
-      if (hit) setPage(hit.path)
+    const listen = (e) => {
+      const d = e.data
+      if (e.source !== frame.current?.contentWindow || !d) return
+      if (d.verixo === 'open') {
+        const href = String(d.href), to = resolvePath(current, href)
+        const hit = files.find((f) => f.path === to || f.path === to + '.html' || f.path === (to ? to + '/' : '') + 'index.html')
+        if (hit) { setAt({ page: hit.path, query: (/\?[^#]*/.exec(href) || [''])[0] }); setTurn((n) => n + 1) }
+      }
+      if (d.verixo === 'call') {
+        let reply
+        try { reply = { data: JSON.parse(JSON.stringify(app.current.call(String(d.method), String(d.path), d.body) ?? null)) } }
+        catch (err) { reply = { error: err.status ? err.message : 'Something went wrong. Please try again.', status: err.status || 500 } }
+        setRole(app.current.role())
+        e.source.postMessage({ verixo: 'reply', id: d.id, ...reply }, '*')
+      }
     }
-    window.addEventListener('message', open)
-    return () => window.removeEventListener('message', open)
+    window.addEventListener('message', listen)
+    return () => window.removeEventListener('message', listen)
   }, [files, current])
   if (!html) return <p className="empty">The preview appears here once the project has an HTML page.</p>
   return (
     <div className="preview">
       {pages.length > 1 && (
-        <select aria-label="Page to preview" value={current} onChange={(e) => setPage(e.target.value)}>
+        <select aria-label="Page to preview" value={current} onChange={(e) => { setAt({ page: e.target.value, query: '' }); setTurn((n) => n + 1) }}>
           {pages.map((f) => <option key={f.path}>{f.path}</option>)}
         </select>
       )}
-      <iframe ref={frame} title="Live preview" srcDoc={html} sandbox="allow-scripts allow-forms allow-modals" />
+      {manifest && (
+        <label className="as"><span>Preview as</span>
+          <select value={role} onChange={(e) => { app.current.as(e.target.value); setRole(e.target.value); setTurn((n) => n + 1) }}>
+            <option value="">Visitor</option>
+            {manifest.roles.map((r) => <option key={r} value={r}>{title(r)}</option>)}
+          </select><small>Test data only</small>
+        </label>
+      )}
+      <iframe key={turn} ref={frame} title="Live preview" srcDoc={html} sandbox="allow-scripts allow-forms allow-modals" />
+    </div>
+  )
+}
+
+const cell = (v) => (v === null || v === undefined ? '' : Array.isArray(v) ? v.join(', ') : String(v))
+function csv(rows) {
+  // A leading apostrophe stops spreadsheets from running a cell as a formula.
+  const safe = (v) => { let t = cell(v); if (/^[=+\-@\t\r]/.test(t) && !/^-?\d+(\.\d+)?$/.test(t)) t = "'" + t; return '"' + t.replace(/"/g, '""') + '"' }
+  return rows.map((r) => r.map(safe).join(',')).join('\r\n')
+}
+function Data({ project, me, onFail }) {
+  const [app, setApp] = useState(null)
+  const [open, setOpen] = useState('members')
+  const [rows, setRows] = useState(null)
+  const base = `projects/${project.id}`
+  const load = () => api('GET', `${base}/app`).then(setApp).catch(onFail)
+  const loadRows = () => { setRows(null); if (open !== 'members') api('GET', `${base}/records?collection=${encodeURIComponent(open)}`).then(setRows).catch(onFail) }
+  useEffect(() => { load() }, [])
+  useEffect(loadRows, [open])
+  if (!app) return <p className="empty">Loading…</p>
+  const names = Object.fromEntries(app.members.map((m) => [m.id, m.name]))
+  const col = app.collections.find((c) => c.name === open)
+  const value = (f, v) => (f.type === 'user' ? names[v] || cell(v) : f.type === 'users' ? (v || []).map((x) => names[x] || x).join(', ') : f.type === 'boolean' && v !== null && v !== undefined ? (v ? 'Yes' : 'No') : cell(v))
+  const change = async (method, path, body, question) => { if (question && !window.confirm(question)) return; try { await api(method, `${base}/${path}`, body); await load(); loadRows() } catch (e) { onFail(e) } }
+  const download = () => {
+    const data = open === 'members' ? [['Name', 'Email', 'Role', 'Joined'], ...app.members.map((m) => [m.name, m.email, m.role, new Date(m.created).toISOString()])]
+      : [['Id', 'Created by', 'Created', ...col.fields.map((f) => title(f.key))], ...rows.map((r) => [r.id, r.owner, new Date(r.created).toISOString(), ...col.fields.map((f) => value(f, r.data[f.key]))])]
+    const url = URL.createObjectURL(new Blob(['\ufeff' + csv(data)], { type: 'text/csv' })), a = document.createElement('a')
+    a.href = url; a.download = `${open}.csv`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+  return (
+    <div className="publish data">
+      {app.errors.length > 0 && <p className="warn">The app settings need fixing: {app.errors[0]} Ask Verixo to fix them.</p>}
+      {!project.site && <p className="notice">Members and records appear here once the app is published and people use it. Preview uses separate test data.</p>}
+      <div className="row"><select aria-label="What to show" value={open} onChange={(e) => setOpen(e.target.value)}>
+        <option value="members">Members ({app.members.length})</option>
+        {app.collections.map((c) => <option key={c.name} value={c.name}>{title(c.name)} ({c.count})</option>)}
+      </select><button onClick={() => { load(); loadRows() }}>Refresh</button><button onClick={download} disabled={open === 'members' ? !app.members.length : !rows?.length}>Download CSV</button></div>
+      {open === 'members' ? <>
+        <p className="muted">{app.managers?.length ? `To run the app yourself, sign up on the live site, then set your role to ${app.managers.join(' or ')} here.` : 'Change what each member can do by changing their role.'}</p>
+        {!app.members.length && <p className="muted">No members yet.</p>}
+        <ul className="inbox">{app.members.map((m) => <li key={m.id}><strong>{m.name}</strong><div className="muted">{m.email} · Joined {when(m.created)}</div>
+          <div className="row"><select aria-label={`Role for ${m.name}`} value={m.role} onChange={(e) => change('PATCH', 'member', { id: m.id, role: e.target.value }, `Change ${m.name} to ${title(e.target.value)}?`)}>
+            {!app.roles.includes(m.role) && <option>{m.role}</option>}{app.roles.map((r) => <option key={r} value={r}>{title(r)}</option>)}</select>
+          <button className="link danger" onClick={() => change('DELETE', 'member', { id: m.id }, `Remove ${m.name}'s account? Records they created stay. This cannot be undone.`)}>Remove</button></div></li>)}</ul>
+      </> : !rows ? <p className="muted">Loading…</p> : <>
+        {!rows.length && <p className="muted">No records yet.</p>}
+        {rows.length > 200 && <p className="muted">Showing the newest 200. Download the CSV for up to 5,000.</p>}
+        <ul className="inbox">{rows.slice(0, 200).map((r) => <li key={r.id}><span className="muted">{when(r.created)}{r.owner ? ` · ${r.owner}` : ''}</span>
+          <dl>{col.fields.map((f) => <div key={f.key}><dt>{title(f.key)}</dt><dd>{value(f, r.data[f.key]) || '–'}</dd></div>)}</dl>
+          <button className="link danger" onClick={() => change('DELETE', 'records', { id: r.id }, 'Delete this record? This cannot be undone.')}>Delete</button></li>)}</ul>
+      </>}
     </div>
   )
 }
@@ -1422,7 +1739,7 @@ function Workspace({ id, me, onBack, onMe, onFail }) {
     } catch (e) { onFail(e); return false } finally { setSending(false) }
   }
   const busy = sending || project.building
-  const tabs = [['chat', 'Build'], ['preview', 'Preview'], ['files', 'Files'], ['history', 'History']]
+  const tabs = [['chat', 'Build'], ['preview', 'Preview'], ['files', 'Files'], ...(project.app ? [['data', 'Data']] : []), ['history', 'History']]
   return (
     <main className={'work show-' + tab}>
       <div className="bar title">
@@ -1438,6 +1755,7 @@ function Workspace({ id, me, onBack, onMe, onFail }) {
         <div hidden={tab !== 'preview' && tab !== 'chat'}><Preview files={project.files} /></div>
         <div hidden={tab !== 'files'}><Files project={project} busy={busy} act={act} /></div>
         {tab === 'publish' && <div><Publish project={project} me={me} busy={busy} act={act} onFail={onFail} /></div>}
+        {tab === 'data' && project.app && <div><Data project={project} me={me} onFail={onFail} /></div>}
         <div hidden={tab !== 'history'}><History project={project} busy={busy} act={act} /></div>
       </section>
     </main>
@@ -1474,8 +1792,9 @@ export default function App() {
 }
 VERIXO_FILE
 cat > "$REPO/src/preview.js" <<'VERIXO_FILE'
+import { SDK } from './engine.mjs'
 // Turns a project's files into one page that can run inside the sandboxed preview.
-const LINKS = `<script>addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]');if(!a)return;var h=a.getAttribute('href');if(h[0]==='#'){e.preventDefault();var t=h.length>1&&document.getElementById(h.slice(1));t?t.scrollIntoView({behavior:'smooth'}):scrollTo(0,0);return}if(/^[a-z]+:|^\\/\\//i.test(h))return;e.preventDefault();parent.postMessage({verixo:'open',href:h},'*')});addEventListener('submit',function(e){var f=e.target;if(!f.matches('form[data-verixo-form]'))return;e.preventDefault();var o=f.querySelector('[data-verixo-status]');if(!o){o=document.createElement('p');o.setAttribute('data-verixo-status','');f.append(o)}o.textContent='This is a preview. Messages are sent once the site is published.'})</script>`
+const LINKS = `<script>addEventListener('click',function(e){if(e.defaultPrevented)return;var a=e.target.closest&&e.target.closest('a[href]');if(!a)return;var h=a.getAttribute('href');if(h[0]==='#'){e.preventDefault();var t=h.length>1&&document.getElementById(h.slice(1));t?t.scrollIntoView({behavior:'smooth'}):scrollTo(0,0);return}if(/^[a-z]+:|^\\/\\//i.test(h))return;e.preventDefault();parent.postMessage({verixo:'open',href:h},'*')});addEventListener('submit',function(e){var f=e.target;if(!f.matches('form[data-verixo-form]'))return;e.preventDefault();var o=f.querySelector('[data-verixo-status]');if(!o){o=document.createElement('p');o.setAttribute('data-verixo-status','');f.append(o)}o.textContent='This is a preview. Messages are sent once the site is published.'})</script>`
 
 export function resolvePath(from, href) {
   const clean = href.split(/[?#]/)[0]
@@ -1492,7 +1811,7 @@ export function entryPage(files) {
   return pages.find((p) => p === 'index.html') || pages.find((p) => p.endsWith('/index.html')) || pages[0] || ''
 }
 
-export function buildPage(files, page) {
+export function buildPage(files, page, query = '') {
   const find = (p) => files.find((f) => f.path === p)
   const main = find(page)
   if (!main) return ''
@@ -1505,6 +1824,12 @@ export function buildPage(files, page) {
     link.replaceWith(style)
   }
   for (const old of doc.querySelectorAll('script[src]')) {
+    if (resolvePath('', old.getAttribute('src')) === '_verixo/sdk.js') {
+      const sdk = doc.createElement('script')
+      sdk.textContent = `window.__verixoPreview=true;window.__verixoQuery=${JSON.stringify(query).replace(/</g, '\\u003c')};${SDK}`
+      old.replaceWith(sdk)
+      continue
+    }
     const file = find(resolvePath(page, old.getAttribute('src')))
     if (!file) continue
     const script = doc.createElement('script')
@@ -1520,6 +1845,277 @@ export function buildPage(files, page) {
   }
   return '<!doctype html>' + doc.documentElement.outerHTML.replace(/<head[^>]*>/i, (h) => h + LINKS)
 }
+VERIXO_FILE
+cat > "$REPO/src/previewApp.js" <<'VERIXO_FILE'
+// Runs an app's backend inside the Verixo page, with test data that is never saved.
+import { checkManifest, handle, AppError } from './engine.mjs'
+
+export function createPreviewApp() {
+  let manifest = null, session = null, count = 0
+  const users = new Map(), records = new Map()
+  const id = (kind) => `${kind}-${++count}`
+  const table = (c) => { if (!records.has(c)) records.set(c, new Map()); return records.get(c) }
+  const store = {
+    user: (i) => users.get(i), users: () => [...users.values()], setRole: (i, role) => { users.get(i).role = role },
+    list: (c) => [...table(c).values()], get: (c, i) => table(c).get(i),
+    insert: (c, owner, data) => { const now = Date.now() + count, r = { id: id('record'), owner, created: now, updated: now, data }; table(c).set(r.id, r); return r },
+    update: (c, i, data) => { const r = { ...table(c).get(i), data, updated: Date.now() }; table(c).set(i, r); return r },
+    remove: (c, i) => { table(c).delete(i) },
+  }
+  const add = (name, email, role) => { const u = { id: id('member'), name, email, role, created: Date.now() }; users.set(u.id, u); return u }
+  const pub = (u) => u && { id: u.id, name: u.name, email: u.email, role: u.role }
+  const find = (email) => [...users.values()].find((u) => u.email === String(email || '').trim().toLowerCase())
+  return {
+    load(source) { manifest = source === undefined ? null : checkManifest(source).manifest || null; return manifest },
+    role: () => (session && users.get(session) ? users.get(session).role : ''),
+    as(role) {
+      if (!role) { session = null; return }
+      const email = `${role.toLowerCase()}@preview.test`
+      const u = find(email) || add(`Test ${role}`, email, role)
+      u.role = role; session = u.id
+    },
+    call(method, path, body) {
+      if (!manifest) throw new AppError(404, 'This project has no app backend.')
+      const user = session ? users.get(session) || null : null
+      const signup = manifest.signup.roles
+      switch (`${method} ${path}`) {
+        case 'GET me': return { user: pub(user) }
+        case 'POST logout': session = null; return { ok: true }
+        case 'POST forgot': return { ok: true }
+        case 'POST login': { const u = find(body.email); if (!u) throw new AppError(401, 'No test member has that email. Sign up first, or use "Preview as" above.'); session = u.id; return { user: pub(u) } }
+        case 'POST signup': {
+          if (!signup.length) throw new AppError(403, 'Sign-up is not open on this site.')
+          const role = body.role || signup[0]
+          if (!signup.includes(role)) throw new AppError(400, 'Please choose a valid account type.')
+          if (!String(body.name || '').trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(body.email || '').trim())) throw new AppError(400, 'Please enter your name and a valid email.')
+          if (String(body.password || '').length < 10) throw new AppError(400, 'Use a password of at least 10 characters.')
+          if (find(body.email)) throw new AppError(409, 'That email already has an account. Please sign in.')
+          const u = add(String(body.name).trim(), String(body.email).trim().toLowerCase(), role)
+          session = u.id
+          return { user: pub(u) }
+        }
+        default: return handle(store, manifest, user, method, path.split('/').filter(Boolean).map(decodeURIComponent), body || {})
+      }
+    },
+  }
+}
+VERIXO_FILE
+cat > "$REPO/src/engine.mjs" <<'VERIXO_FILE'
+// Verixo app engine: checks an app's verixo.json and applies its rules to every read and write.
+// The server uses it for live apps and the browser uses it for Preview, so both behave the same.
+export class AppError extends Error { constructor(status, message) { super(message); this.status = status } }
+const fail = (status, message) => { throw new AppError(status, message) }
+const NAME = /^[a-z][a-zA-Z0-9_]{0,39}$/
+const TYPES = ['text', 'longtext', 'number', 'boolean', 'date', 'datetime', 'time', 'email', 'phone', 'url', 'choice', 'list', 'user', 'users', 'ref']
+const SPECIAL = ['public', 'members', 'owner', 'nobody']
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
+const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
+
+export function checkManifest(source) {
+  let m = source
+  if (typeof source === 'string') { try { m = JSON.parse(source) } catch { return { errors: ['verixo.json is not valid JSON.'] } } }
+  if (!isObject(m)) return { errors: ['verixo.json must be an object.'] }
+  const errors = [], roles = Array.isArray(m.roles) ? m.roles : []
+  if (!roles.length || roles.length > 12) errors.push('verixo.json needs 1 to 12 roles.')
+  for (const r of roles) if (typeof r !== 'string' || !NAME.test(r) || SPECIAL.includes(r)) errors.push(`verixo.json has an invalid role name: ${String(r).slice(0, 40)}.`)
+  const managers = Array.isArray(m.managers) ? m.managers : []
+  for (const r of managers) if (!roles.includes(r)) errors.push(`verixo.json managers has an unknown role: ${String(r).slice(0, 40)}.`)
+  const signup = isObject(m.signup) ? m.signup : {}
+  const open = Array.isArray(signup.roles) ? signup.roles : []
+  for (const r of open) {
+    if (!roles.includes(r)) errors.push(`verixo.json signup.roles has an unknown role: ${String(r).slice(0, 40)}.`)
+    if (managers.includes(r)) errors.push(`verixo.json signup.roles must not include the manager role ${r}, because anyone could then give themselves full control.`)
+  }
+  const rule = (list, where, fields) => {
+    if (!Array.isArray(list)) { errors.push(`${where} must be a list such as ["owner"].`); return [] }
+    for (const t of list) {
+      if (typeof t === 'string' && t.startsWith('field:')) {
+        const f = fields && fields[t.slice(6)]
+        if (!f || !['user', 'users'].includes(f.type)) errors.push(`${where} uses ${t}, which is not a user field.`)
+      } else if (!SPECIAL.includes(t) && !roles.includes(t)) errors.push(`${where} uses an unknown role: ${String(t).slice(0, 40)}.`)
+    }
+    return list
+  }
+  const directory = isObject(m.directory) ? m.directory : {}
+  const out = { roles, managers, signup: { roles: open }, directory: { read: rule(directory.read || managers, 'directory.read'), emails: rule(directory.emails || managers, 'directory.emails') }, collections: {} }
+  if (['public', 'owner'].some((t) => [...out.directory.read, ...out.directory.emails].includes(t))) errors.push('directory rules can only use roles or "members".')
+  const names = isObject(m.collections) ? Object.keys(m.collections) : []
+  if (names.length > 40) errors.push('verixo.json can have up to 40 collections.')
+  for (const name of names.slice(0, 40)) {
+    const c = m.collections[name], at = `collection ${name}`
+    if (!NAME.test(name)) { errors.push(`${at} has an invalid name.`); continue }
+    if (!isObject(c) || !isObject(c.fields) || !Object.keys(c.fields).length) { errors.push(`${at} needs fields.`); continue }
+    if (Object.keys(c.fields).length > 60) errors.push(`${at} has too many fields.`)
+    const fields = {}
+    for (const [key, raw] of Object.entries(c.fields)) {
+      const f = typeof raw === 'string' ? { type: raw } : raw
+      if (!NAME.test(key) || ['id', 'owner', 'ownerName', 'created', 'updated'].includes(key)) { errors.push(`${at} has an invalid or reserved field name: ${key}.`); continue }
+      if (!isObject(f) || !TYPES.includes(f.type)) { errors.push(`${at} field ${key} needs a valid type.`); continue }
+      if (f.type === 'choice' && (!Array.isArray(f.options) || !f.options.length || f.options.some((o) => typeof o !== 'string'))) errors.push(`${at} field ${key} needs a list of text options.`)
+      if (f.type === 'ref' && !names.includes(f.to)) errors.push(`${at} field ${key} refers to an unknown collection.`)
+      fields[key] = f
+    }
+    for (const [key, f] of Object.entries(fields)) for (const k of ['read', 'write']) if (f[k] !== undefined) rule(f[k], `${at} field ${key} ${k}`, fields)
+    const col = { fields, unique: [] }
+    for (const k of ['read', 'create', 'update', 'delete']) col[k] = c[k] === undefined ? (errors.push(`${at} needs a "${k}" rule.`), []) : rule(c[k], `${at} ${k}`, fields)
+    if (col.create.some((t) => t === 'owner' || String(t).startsWith('field:'))) errors.push(`${at} create can only use "public", "members" or roles.`)
+    if (['update', 'delete'].some((k) => col[k].includes('public'))) errors.push(`${at} must not let the public update or delete records.`)
+    for (const u of Array.isArray(c.unique) ? c.unique : []) {
+      if (!Array.isArray(u) || !u.length || u.some((k) => !has(fields, k))) errors.push(`${at} has an invalid unique rule.`)
+      else col.unique.push(u)
+    }
+    out.collections[name] = col
+  }
+  return { errors: [...new Set(errors)].slice(0, 25), manifest: out }
+}
+
+export function allowed(rule, user, record) {
+  return rule.some((t) => {
+    if (t === 'nobody') return false
+    if (t === 'public') return true
+    if (!user) return false
+    if (t === 'members') return true
+    if (t === 'owner') return !!record && record.owner === user.id
+    if (t.startsWith('field:')) { const v = record && record.data[t.slice(6)]; return Array.isArray(v) ? v.includes(user.id) : !!v && v === user.id }
+    return user.role === t
+  })
+}
+
+function cleanValue(store, key, f, v) {
+  const label = f.label || key.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').toLowerCase()
+  if (v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length && f.required)) {
+    if (f.required) fail(400, `Please fill in ${label}.`)
+    return f.type === 'list' || f.type === 'users' ? [] : null
+  }
+  const bad = () => fail(400, `Please check ${label}.`)
+  const str = (max) => { if (typeof v !== 'string') bad(); const s = v.trim(); if (s.length > max) fail(400, `${label} is too long.`); return s }
+  switch (f.type) {
+    case 'text': case 'phone': return str(Math.min(f.max || 500, 500))
+    case 'longtext': return str(Math.min(f.max || 10000, 10000))
+    case 'email': { const s = str(200); return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) ? s : bad() }
+    case 'url': { const s = str(1000); return /^https?:\/\/[^\s]+$/i.test(s) ? s : bad() }
+    case 'number': { const n = typeof v === 'string' ? Number(v) : v; if (typeof n !== 'number' || !Number.isFinite(n) || (typeof f.min === 'number' && n < f.min) || (typeof f.max === 'number' && n > f.max)) bad(); return n }
+    case 'boolean': return v === true || v === 'true' || v === 'on' ? true : v === false || v === 'false' ? false : bad()
+    case 'date': { const s = str(10); return /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) ? s : bad() }
+    case 'time': { const s = str(8); return /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(s) ? s.slice(0, 5) : bad() }
+    case 'datetime': { const s = str(40); return Number.isNaN(Date.parse(s)) ? bad() : s }
+    case 'choice': return f.options.includes(v) ? v : bad()
+    case 'list': if (!Array.isArray(v) || v.length > 100 || v.some((x) => typeof x !== 'string' || x.length > 500)) bad(); return v
+    case 'user': if (typeof v !== 'string' || !store.user(v)) bad(); return v
+    case 'users': if (!Array.isArray(v) || v.length > 50 || v.some((x) => typeof x !== 'string' || !store.user(x))) bad(); return [...new Set(v)]
+    case 'ref': if (typeof v !== 'string' || !store.get(f.to, v)) bad(); return v
+    default: return bad()
+  }
+}
+
+const show = (store, col, rec, user) => {
+  const out = { id: rec.id, owner: user ? rec.owner : null, ownerName: user && rec.owner ? (store.user(rec.owner) || {}).name || 'Former member' : null, created: rec.created, updated: rec.updated }
+  for (const [k, f] of Object.entries(col.fields)) if (!f.read || allowed(f.read, user, rec)) out[k] = has(rec.data, k) ? rec.data[k] : null
+  return out
+}
+const checkUnique = (store, name, col, data, id) => {
+  for (const keys of col.unique) {
+    if (keys.some((k) => data[k] === null || data[k] === undefined || data[k] === '')) continue
+    if (store.list(name).some((r) => r.id !== id && keys.every((k) => JSON.stringify(r.data[k]) === JSON.stringify(data[k])))) fail(409, 'That is already taken. Please choose something else.')
+  }
+}
+
+// store: user(id), users(), setRole(id, role), list(col), get(col, id), insert(col, owner, data), update(col, id, data), remove(col, id)
+export function handle(store, m, user, method, parts, body) {
+  if (parts[0] === 'members') {
+    if (method === 'GET' && parts.length === 1) {
+      if (!allowed(m.directory.read, user)) fail(user ? 403 : 401, user ? 'You do not have access to this.' : 'Please sign in.')
+      const emails = allowed(m.directory.emails, user)
+      return store.users().map((u) => ({ id: u.id, name: u.name, role: u.role, created: u.created, ...(emails ? { email: u.email } : {}) }))
+    }
+    if (method === 'PATCH' && parts.length === 2) {
+      if (!user) fail(401, 'Please sign in.')
+      if (!m.managers.includes(user.role)) fail(403, 'You do not have access to this.')
+      if (!m.roles.includes(body.role)) fail(400, 'Unknown role.')
+      const target = store.user(parts[1])
+      if (!target) fail(404, 'Member not found.')
+      if (target.id === user.id) fail(400, 'You cannot change your own role.')
+      store.setRole(target.id, body.role)
+      return { id: target.id, name: target.name, role: body.role }
+    }
+    fail(404, 'Not found.')
+  }
+  if (parts[0] !== 'data' || !has(m.collections, parts[1] || '') || parts.length > 3) fail(404, 'Not found.')
+  const name = parts[1], col = m.collections[name], id = parts[2]
+  const need = (rule, rec) => { if (!allowed(rule, user, rec)) fail(user ? 403 : 401, user ? 'You do not have access to this.' : 'Please sign in.') }
+  if (method === 'GET' && !id) {
+    if (!user && !col.read.includes('public')) fail(401, 'Please sign in.')
+    const where = isObject(body.where) ? body.where : {}, sort = typeof body.sort === 'string' ? body.sort : '-created'
+    const visible = (k) => ['id', 'owner', 'created', 'updated'].includes(k) || has(col.fields, k)
+    for (const k of Object.keys(where)) if (!visible(k)) fail(400, `Unknown field: ${k.slice(0, 40)}`)
+    const key = sort.replace(/^-/, ''), down = sort.startsWith('-')
+    if (!visible(key)) fail(400, `Unknown field: ${key.slice(0, 40)}`)
+    let rows = store.list(name).filter((r) => allowed(col.read, user, r)).map((r) => show(store, col, r, user))
+    // Filters run on what this person may see, so they cannot be used to guess hidden fields.
+    rows = rows.filter((r) => Object.entries(where).every(([k, want]) => {
+      const v = r[k] === undefined ? null : r[k]
+      if (isObject(want)) return Object.entries(want).every(([op, x]) => op === 'not' ? v !== x : op === 'in' ? Array.isArray(x) && x.includes(v) : op === 'has' ? Array.isArray(v) && v.includes(x)
+        : op === 'contains' ? String(v ?? '').toLowerCase().includes(String(x).toLowerCase()) : v !== null && (op === 'gte' ? v >= x : op === 'lte' ? v <= x : op === 'gt' ? v > x : op === 'lt' ? v < x : fail(400, 'Unknown filter.')))
+      return Array.isArray(v) ? v.includes(want) : v === want
+    }))
+    rows.sort((a, b) => { const x = a[key] ?? '', y = b[key] ?? ''; return (x < y ? -1 : x > y ? 1 : 0) * (down ? -1 : 1) })
+    const start = Math.max(0, Math.floor(Number(body.offset)) || 0), size = Math.min(200, Math.max(1, Math.floor(Number(body.limit)) || 50))
+    return { items: rows.slice(start, start + size), total: rows.length }
+  }
+  if (method === 'POST' && !id) {
+    need(col.create)
+    if (!isObject(body)) fail(400, 'Invalid request.')
+    const data = {}
+    for (const k of Object.keys(body)) if (!has(col.fields, k)) fail(400, `Unknown field: ${k.slice(0, 40)}`)
+    const mine = { owner: user ? user.id : null, data: {} }
+    for (const [k, f] of Object.entries(col.fields)) {
+      const open = !f.write || allowed(f.write, user, mine)
+      const v = open && has(body, k) && body[k] !== '' && body[k] !== null ? body[k] : f.default
+      data[k] = cleanValue(store, k, open ? f : { ...f, required: false }, v)
+    }
+    checkUnique(store, name, col, data)
+    return show(store, col, store.insert(name, user ? user.id : null, data), user)
+  }
+  const rec = id && store.get(name, id)
+  if (!rec || !allowed(col.read, user, rec)) fail(404, 'Not found.')
+  if (method === 'GET') return show(store, col, rec, user)
+  if (method === 'PATCH') {
+    need(col.update, rec)
+    const data = { ...rec.data }
+    for (const [k, v] of Object.entries(isObject(body) ? body : {})) {
+      const f = has(col.fields, k) && col.fields[k]
+      if (!f) fail(400, `Unknown field: ${k.slice(0, 40)}`)
+      if (f.write && !allowed(f.write, user, rec)) fail(403, `You cannot change ${k}.`)
+      data[k] = cleanValue(store, k, f, v)
+    }
+    checkUnique(store, name, col, data, rec.id)
+    return show(store, col, store.update(name, rec.id, data), user)
+  }
+  if (method === 'DELETE') { need(col.delete, rec); store.remove(name, rec.id); return { ok: true } }
+  return fail(405, 'Not allowed.')
+}
+
+// The code apps use. Live apps call the server; Preview passes the same calls to the Verixo page around it.
+export const SDK = `(function(){
+var preview=window.__verixoPreview,wait={},n=0;
+if(preview)addEventListener('message',function(e){var d=e.data;if(e.source!==parent||!d||d.verixo!=='reply'||!wait[d.id])return;var w=wait[d.id];delete wait[d.id];d.error?w[1](Object.assign(new Error(d.error),{status:d.status})):w[0](d.data)});
+function call(method,path,body){
+  if(preview)return new Promise(function(ok,no){var id=++n;wait[id]=[ok,no];parent.postMessage({verixo:'call',id:id,method:method,path:path,body:JSON.parse(JSON.stringify(body||{}))},'*')});
+  var get=method==='GET',url='/_verixo/api/'+path+(get&&body?'?q='+encodeURIComponent(JSON.stringify(body)):'');
+  return fetch(url,{method:method,headers:get?{}:{'Content-Type':'application/json'},body:get?undefined:JSON.stringify(body||{})}).catch(function(){throw new Error('Cannot connect. Please check your connection and try again.')}).then(function(r){return r.json().catch(function(){return{}}).then(function(d){if(!r.ok)throw Object.assign(new Error(d.error||'Something went wrong. Please try again.'),{status:r.status});return d})});
+}
+function esc(v){return String(v===null||v===undefined?'':v).replace(/[&<>"'\`]/g,function(c){return'&#'+c.charCodeAt(0)+';'})}
+function Safe(s){this.s=s}Safe.prototype.toString=function(){return this.s};
+function put(v){return v instanceof Safe?v.s:Array.isArray(v)?v.map(put).join(''):v===false?'':esc(v)}
+var E=encodeURIComponent;
+window.verixo={
+  signUp:function(d){return call('POST','signup',d)},signIn:function(d){return call('POST','login',d)},signOut:function(){return call('POST','logout')},
+  me:function(){return call('GET','me').then(function(d){return d.user})},forgotPassword:function(email){return call('POST','forgot',{email:email})},
+  members:function(){return call('GET','members')},setRole:function(id,role){return call('PATCH','members/'+E(id),{role:role})},
+  data:function(c){var p='data/'+E(c);return{list:function(o){return call('GET',p,o||{})},get:function(id){return call('GET',p+'/'+E(id))},create:function(d){return call('POST',p,d)},update:function(id,d){return call('PATCH',p+'/'+E(id),d)},remove:function(id){return call('DELETE',p+'/'+E(id))}}},
+  go:function(url){preview?parent.postMessage({verixo:'open',href:String(url)},'*'):location.assign(url)},params:function(){return new URLSearchParams(preview?window.__verixoQuery:location.search)},
+  html:function(s){var o=s[0];for(var i=1;i<arguments.length;i++)o+=put(arguments[i])+s[i];return new Safe(o)}
+};})();`
 VERIXO_FILE
 cat > "$REPO/src/verixo.css" <<'VERIXO_FILE'
 :root { color-scheme: dark; --bg: #050b18; --panel: #0b1528; --raise: #13213b; --line: #24385c; --text: #eef3fc; --muted: #9fb0cc; --gold: #f5b921; --cyan: #41cdf0; --red: #ff8f8f; }
@@ -1589,8 +2185,8 @@ dd { white-space: pre-wrap; overflow-wrap: anywhere; }
 .work { flex: 1; min-height: 0; display: grid; grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr); }
 .bar { display: flex; gap: 8px; align-items: center; padding: 8px; }
 .title h1 { flex: 1; min-width: 0; font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tabs { display: flex; border-bottom: 1px solid var(--line); }
-.tabs button { flex: 1; padding: 8px 4px; border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; color: var(--muted); }
+.tabs { display: flex; overflow-x: auto; border-bottom: 1px solid var(--line); }
+.tabs button { flex: 1 0 auto; padding: 8px 10px; border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; color: var(--muted); }
 .tabs [aria-current=true] { color: var(--text); border-color: var(--gold); font-weight: 600; }
 .left, .right, .right > div, .chat, .preview, .files { min-height: 0; min-width: 0; height: 100%; }
 .right { overflow: auto; }
@@ -1651,6 +2247,11 @@ legend { padding: 0 6px; color: var(--muted); font-size: 14px; }
 .ticks { display: grid; gap: 6px; padding-left: 20px; list-style: disc; }
 progress { width: 100%; height: 10px; accent-color: var(--gold); }
 .notice { border: 1px solid var(--gold); border-radius: 10px; padding: 8px 14px; }
+.as { display: flex; align-items: center; gap: 10px; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--panel); white-space: nowrap; font-size: 14px; }
+.as select { flex: 1; border: 1px solid var(--line); border-radius: 8px; }
+.as small { color: var(--muted); }
+.data select { flex: 1 1 180px; width: auto; }
+.data .inbox .row { margin: 10px 0; }
 VERIXO_FILE
 OUT=$(mktemp -d)
 cd "$REPO"
@@ -1660,10 +2261,11 @@ node_modules/.bin/vite build --outDir "$OUT/dist" --emptyOutDir
 
 say "Starting the new backend"
 [ -e "$HOME/verixo-data/verixo.db" ] || grep -q '^VERIXO_INVITE_CODE=.' "$BACK/.env" 2>/dev/null || set_env VERIXO_INVITE_CODE "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+cp "$REPO/src/engine.mjs" "$REPO/server/engine.mjs"; cp "$REPO/src/engine.mjs" "$BACK/engine.mjs"
 cp "$REPO/server/index.js" "$BACK/server.js"
 node --check "$BACK/server.js"
 restart
-healthy '"version":"1.4"'
+healthy '"version":"1.5"'
 
 if ! grep -qF "*.$DOMAIN" "$CADDY"; then
   say "Setting up addresses for published sites"
@@ -1684,7 +2286,7 @@ rm -rf "$WEB"; cp -a "$OUT/dist" "$WEB"; rm -rf "$OUT"
 trap - ERR
 echo "$B" > "$SAFE/latest"
 
-say "DONE. Verixo 1.4 is live."
+say "DONE. Verixo 1.5 is live."
 CODE=$(grep '^VERIXO_INVITE_CODE=' "$BACK/.env" | cut -d= -f2 || true)
 if [ -n "$CODE" ]; then echo "Sign-ups are open with this invite code (keep it private):  $CODE"; else echo "Sign-ups are closed."; fi
 curl -fsS http://127.0.0.1:3000/api/health | grep -q '"ai":true' || echo "The AI key is not set yet. Run:  bash $REPO/verixo-step1.sh key"
