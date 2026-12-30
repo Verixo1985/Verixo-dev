@@ -2,6 +2,7 @@
 # Verixo Dev AI, step 1: accounts, saved projects, files, versions, live preview.
 #   bash verixo-step1.sh         install (backs up first, undoes itself on failure)
 #   bash verixo-step1.sh key     set a new OpenAI key (hidden while you paste)
+#   bash verixo-step1.sh model NAME   choose the AI model, for example gpt-6-luna or gpt-6.2-sol
 #   bash verixo-step1.sh undo    go back to how things were before the install
 set -Eeuo pipefail
 REPO="$HOME/Verixo-dev"; BACK="$HOME/verixo-backend"; WEB="${VERIXO_WEB:-/var/www/verixo/dist}"; SAFE="$HOME/verixo-backups"
@@ -24,7 +25,7 @@ find_service() {
   [ -n "$KIND" ] || die "I could not tell how the backend is started, so nothing was changed. Send Claude a screenshot of:  ps -fp $PID; pm2 ls"
 }
 restart() { if [ "$KIND" = pm2 ]; then pm2 restart "$NAME" >/dev/null; else systemctl restart "$NAME"; fi; }
-healthy() { for _ in $(seq 20); do sleep 1; curl -fsS -m 3 http://127.0.0.1:3000/api/health 2>/dev/null | grep -q step1 && return 0; done; return 1; }
+healthy() { for _ in $(seq 20); do sleep 1; curl -fsS -m 3 http://127.0.0.1:3000/api/health 2>/dev/null | grep -q "${1:-\"ok\":true}" && return 0; done; return 1; }
 restore() {
   cp -a "$1/server.js" "$BACK/server.js"
   rm -rf "$REPO/src"; cp -a "$1/src" "$REPO/src"
@@ -49,6 +50,11 @@ key)
   set_env OPENAI_API_KEY "$KEY"; restart
   healthy || die "The key was saved but the backend did not restart. Send Claude a screenshot."
   say "New key saved."; exit 0 ;;
+model)
+  [[ "${2:-}" =~ ^[A-Za-z0-9._:-]{3,60}$ ]] || die "Give a model name, for example:  bash verixo-step1.sh model gpt-6.2-sol"
+  find_service; set_env VERIXO_MODEL "$2"; restart
+  healthy || die "The backend did not restart. Send Claude a screenshot."
+  say "Verixo now uses $2."; exit 0 ;;
 undo)
   LAST=$(cat "$SAFE/latest" 2>/dev/null) || die "There is no backup to go back to."
   find_service; restore "$LAST"; say "Verixo is back to how it was. Accounts and projects are kept in ~/verixo-data."; exit 0 ;;
@@ -99,7 +105,7 @@ loadEnv(path.join(__dirname, '.env'));
 const num = (v, d) => (Number(v) > 0 ? Number(v) : d);
 const PORT = num(process.env.PORT, 3000);
 const DATA = process.env.VERIXO_DATA || path.join(os.homedir(), 'verixo-data');
-const MODEL = process.env.VERIXO_MODEL || 'gpt-4o-mini';
+const MODEL = process.env.VERIXO_MODEL || 'gpt-6-luna';
 const AI_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
 const USER_LIMIT = num(process.env.VERIXO_USER_DAILY, 10);
 const TOTAL_LIMIT = num(process.env.VERIXO_TOTAL_DAILY, 200);
@@ -208,7 +214,7 @@ function ownProject(user, id) {
 }
 const filesOf = (id) => all('SELECT path, content FROM files WHERE project_id = ? ORDER BY path', id).map((f) => ({ path: f.path, content: f.content }));
 const view = (p) => ({
-  id: p.id, name: p.name, updated: p.updated, files: filesOf(p.id),
+  id: p.id, name: p.name, updated: p.updated, building: building.has(p.id), files: filesOf(p.id),
   messages: all('SELECT id, role, content, created FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 100', p.id).reverse(),
   versions: all('SELECT id, label, created FROM versions WHERE project_id = ? ORDER BY id DESC', p.id),
 });
@@ -237,7 +243,10 @@ Rules:
 - "files" holds only files you create or change, each with its COMPLETE new content. Never abbreviate or leave placeholders.
 - Leave unrelated files alone. Use "delete" only when asked to or when a file is replaced.
 - Unless asked for something else, build websites and browser apps in plain HTML, CSS and JavaScript with index.html as the entry point, relative links, and separate files for css and js.
-- Make the design responsive, accessible and professional. Do not invent customer reviews, statistics or certifications.
+- Every page must look professionally designed, never like unstyled HTML. Put the design in one shared stylesheet that you create and that every page links to: a deliberate colour palette and type scale, a header with real navigation, a strong opening section, well-spaced sections and cards, styled buttons and forms, hover and focus states, and a footer.
+- Design for phones first, then wider screens. Navigation, forms and text must work at 360px wide without sideways scrolling.
+- Write full, specific copy for each page. Mark facts you do not know, such as a phone number, clearly as placeholders. Do not invent customer reviews, statistics or certifications.
+- Only link to files that exist or that you create in this reply. Do not link to image files; use CSS, inline SVG or gradients.
 - "message" is a short plain-language summary of what you did, what does not work yet, and the best next step.
 - If the request is too large for one reply, build the first complete, working part and list the remaining parts in "message".
 - If the request is only a question, answer in "message" and leave "files" empty.`;
@@ -252,43 +261,93 @@ function takeCredit(userId) {
   const day = today();
   return () => run('UPDATE usage SET n = MAX(0, n - 1) WHERE day = ? AND user_id = ?', day, userId);
 }
-async function askAI(project, prompt) {
-  let room = CONTEXT;
-  const shown = [], hidden = [];
-  for (const f of filesOf(project.id)) {
-    if (f.content.length <= room) { room -= f.content.length; shown.push(f); } else hidden.push(f.path);
-  }
-  const history = all('SELECT role, content FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 12', project.id).reverse()
-    .map((m) => ({ role: m.role, content: m.content.slice(0, 4000) }));
-  const state = `Project: ${project.name}\nCurrent files (JSON):\n${JSON.stringify(shown)}` +
-    (hidden.length ? `\nThese files exist but were too large to show. Do not overwrite them: ${hidden.join(', ')}` : '');
-  let r;
+const SCHEMA = { name: 'build', strict: true, schema: { type: 'object', additionalProperties: false, required: ['message', 'files', 'delete'], properties: {
+  message: { type: 'string' }, delete: { type: 'array', items: { type: 'string' } },
+  files: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
+} } };
+async function callAI(messages) {
+  const payload = { model: MODEL, response_format: { type: 'json_schema', json_schema: SCHEMA }, messages };
+  if (!/^gpt-4/.test(MODEL)) payload.max_completion_tokens = 60000;
+  let r, data;
   try {
     r = await fetch(AI_URL + '/chat/completions', {
-      method: 'POST', signal: AbortSignal.timeout(280000),
+      method: 'POST', signal: AbortSignal.timeout(600000),
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.OPENAI_API_KEY },
-      body: JSON.stringify({ model: MODEL, response_format: { type: 'json_object' },
-        messages: [{ role: 'system', content: SYSTEM }, ...history, { role: 'user', content: state + '\n\nRequest: ' + prompt }] }),
+      body: JSON.stringify(payload),
     });
+    if (r.ok) data = await r.json();
   } catch (e) {
     console.error('AI request failed:', e.message);
     throw new Fail(504, 'The AI took too long or could not be reached. Please try again.');
   }
   if (!r.ok) {
     const detail = await r.text().catch(() => '');
-    console.error('AI error', r.status, detail.slice(0, 300).replace(/sk-[\w-]+/g, 'sk-***'));
+    console.error('AI error', r.status, detail.slice(0, 300).replace(/sk-[\w*-]+/g, 'sk-***'));
     const e = new Fail(502, r.status === 401 ? 'The AI key was rejected. The site owner needs to update it.'
-      : r.status === 429 ? 'The AI account is out of credit or too busy. Please try again later.' : 'The AI could not complete this request.');
+      : r.status === 429 ? 'The AI account is out of credit or too busy. Please try again later.'
+      : r.status === 404 || r.status === 403 ? `This AI account cannot use the model ${MODEL}.` : 'The AI could not complete this request.');
     e.refund = true;
     throw e;
   }
-  const choice = ((await r.json()).choices || [])[0] || {};
+  const choice = (data.choices || [])[0] || {};
   if (choice.finish_reason === 'length') throw new Fail(422, 'That was too much for one build. Ask for one part at a time, for example "build the login page first".');
   let out;
   try { out = JSON.parse(choice.message.content); } catch { throw new Fail(502, 'The AI sent an unreadable answer. Please try again.'); }
   const files = (Array.isArray(out.files) ? out.files : []).map((f) => ({ path: cleanPath(f && f.path), content: f.content }));
-  if (files.some((f) => hidden.includes(f.path))) throw new Fail(422, 'The AI tried to replace a file it could not fully read, so nothing was changed.');
-  return { files, remove: (Array.isArray(out.delete) ? out.delete : []).map(cleanPath), message: String(out.message || 'Done.').slice(0, 8000) };
+  if (files.some((f) => typeof f.content !== 'string')) throw new Fail(502, 'The AI sent an unreadable answer. Please try again.');
+  return { files, remove: (Array.isArray(out.delete) ? out.delete : []).map(cleanPath), message: String(out.message || 'Done.').slice(0, 8000), raw: choice.message.content };
+}
+// Finds pages without any design and links to files that do not exist.
+function problems(map, changed) {
+  const found = [];
+  const local = (from, ref) => {
+    const clean = ref.split(/[?#]/)[0];
+    if (!clean || /^[a-z][a-z0-9+.-]*:|^\/\//i.test(ref) || /[{}$<>]/.test(ref)) return '';
+    const at = clean.startsWith('/') ? [] : from.split('/').slice(0, -1);
+    for (const part of clean.split('/')) { if (part === '..') at.pop(); else if (part && part !== '.') at.push(part); }
+    return at.join('/') + (clean.endsWith('/') && at.length ? '/index.html' : '') || 'index.html';
+  };
+  for (const file of changed) {
+    const body = map.get(file);
+    if (body === undefined) continue;
+    const html = /\.html?$/i.test(file), css = /\.css$/i.test(file);
+    if (!html && !css) continue;
+    const markup = html ? body.replace(/<script\b(?![^>]*\bsrc=)[\s\S]*?<\/script>/gi, '') : body;
+    const refs = html ? [...markup.matchAll(/<(?:a|link|script|img|source|iframe)\b[^>]*?\b(?:href|src)\s*=\s*["']([^"']+)["']/gi)] : [...body.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/gi)];
+    for (const m of refs) { const to = local(file, m[1].trim()); if (to && !map.has(to)) found.push(`${file} links to ${to}, which does not exist.`); }
+    if (html && !/<style\b/i.test(markup) && !/<link\b[^>]*stylesheet/i.test(markup)) found.push(`${file} has no stylesheet, so it looks unstyled.`);
+  }
+  return [...new Set(found)].slice(0, 30);
+}
+async function askAI(project, prompt) {
+  let room = CONTEXT;
+  const shown = [], hidden = [], current = filesOf(project.id);
+  for (const f of current) {
+    if (f.content.length <= room) { room -= f.content.length; shown.push(f); } else hidden.push(f.path);
+  }
+  const history = all('SELECT role, content FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 13', project.id).slice(1).reverse()
+    .map((m) => ({ role: m.role, content: m.content.slice(0, 4000) }));
+  const state = `Today is ${today()}.\nProject: ${project.name}\nCurrent files (JSON):\n${JSON.stringify(shown)}` +
+    (hidden.length ? `\nThese files exist but were too large to show. Do not overwrite them: ${hidden.join(', ')}` : '');
+  const talk = [{ role: 'system', content: SYSTEM }, ...history, { role: 'user', content: state + '\n\nRequest: ' + prompt }];
+  const guard = (o) => { if (o.files.some((f) => hidden.includes(f.path))) throw new Fail(422, 'The AI tried to replace a file it could not fully read, so nothing was changed.'); };
+  const out = await callAI(talk);
+  guard(out);
+  const files = new Map(out.files.map((f) => [f.path, f.content]));
+  const remove = new Set(out.remove.filter((f) => !files.has(f)));
+  const merged = () => { const m = new Map(current.map((f) => [f.path, f.content])); for (const f of remove) m.delete(f); for (const [k, v] of files) m.set(k, v); return m; };
+  let bad = problems(merged(), files.keys()), message = out.message;
+  if (bad.length) {
+    try {
+      const fix = await callAI([...talk, { role: 'assistant', content: out.raw },
+        { role: 'user', content: 'An automatic check found these problems in your work:\n- ' + bad.join('\n- ') + '\nFix all of them. Return only the files you add or change, each complete.' }]);
+      guard(fix);
+      for (const f of fix.files) { files.set(f.path, f.content); remove.delete(f.path); }
+      bad = problems(merged(), files.keys());
+    } catch (e) { console.error('Repair failed:', e.message); }
+    if (bad.length) message += '\n\nStill to fix:\n- ' + bad.slice(0, 5).join('\n- ');
+  }
+  return { files: [...files].map(([path, content]) => ({ path, content })), remove: [...remove], message };
 }
 
 // ---------- zip export ----------
@@ -313,7 +372,7 @@ function zip(files) {
 
 // ---------- routes ----------
 const routes = {
-  'GET health': () => ({ ok: true, version: 'step1', ai: !!process.env.OPENAI_API_KEY }),
+  'GET health': () => ({ ok: true, version: '1.1', model: MODEL, ai: !!process.env.OPENAI_API_KEY }),
   'POST signup': async ({ req, res, body }) => {
     throttle(req);
     const code = process.env.VERIXO_INVITE_CODE;
@@ -392,19 +451,27 @@ const routes = {
     idle(p);
     const refund = takeCredit(u.id);
     building.add(p.id);
-    try {
-      const out = await askAI(p, prompt);
-      tx(() => {
-        if (out.files.length || out.remove.length) {
-          saveVersion(p.id, 'Before: ' + prompt);
-          for (const f of out.remove) run('DELETE FROM files WHERE project_id = ? AND path = ?', p.id, f);
-          for (const f of out.files) putFile(p.id, f.path, f.content);
-          checkSize(p.id);
-        }
-        say(p.id, 'user', prompt); say(p.id, 'assistant', out.message); touch(p.id);
-      });
-      return { project: view(project()), changed: out.files.map((f) => f.path), me: profile(u) };
-    } catch (e) { if (e.refund) refund(); throw e; } finally { building.delete(p.id); }
+    say(p.id, 'user', prompt); touch(p.id);
+    // The build carries on by itself, so a locked phone or lost signal does not stop it.
+    (async () => {
+      try {
+        const out = await askAI(p, prompt);
+        tx(() => {
+          if (out.files.length || out.remove.length) {
+            saveVersion(p.id, 'Before: ' + prompt);
+            for (const f of out.remove) run('DELETE FROM files WHERE project_id = ? AND path = ?', p.id, f);
+            for (const f of out.files) putFile(p.id, f.path, f.content);
+            checkSize(p.id);
+          }
+          say(p.id, 'assistant', out.message); touch(p.id);
+        });
+      } catch (e) {
+        if (!(e instanceof Fail)) console.error(e);
+        if (e.refund) refund();
+        say(p.id, 'assistant', 'Nothing was changed. ' + (e instanceof Fail ? e.message : 'Something went wrong. Please try again.'));
+      } finally { building.delete(p.id); }
+    })().catch(console.error);
+    return { project: view(project()), me: profile(u) };
   },
 };
 function idle(p) { if (building.has(p.id)) throw new Fail(409, 'Verixo is still building this project. Please wait.'); }
@@ -566,7 +633,7 @@ function Chat({ project, busy, onBuild }) {
           </div>
         )}
         {project.messages.map((m) => <p key={m.id} className={'msg ' + m.role}>{m.content}</p>)}
-        {busy && <p className="msg assistant working">Building. This can take a minute or two…</p>}
+        {busy && <p className="msg assistant working">Building and checking. This can take several minutes. You can leave this page and come back.</p>}
         <div ref={end} />
       </div>
       <form className="ask" onSubmit={(e) => { e.preventDefault(); send() }}>
@@ -653,23 +720,36 @@ function History({ project, busy, act }) {
 function Workspace({ id, onBack, onMe, onFail }) {
   const [project, setProject] = useState(null)
   const [tab, setTab] = useState('chat')
-  const [busy, setBusy] = useState(false)
+  const [sending, setSending] = useState(false)
   useEffect(() => { api('GET', 'projects/' + id).then(setProject).catch((e) => { onFail(e); onBack() }) }, [id])
+  // While Verixo builds, check for the result every few seconds. A dropped connection just tries again.
+  const running = project?.building
+  useEffect(() => {
+    if (!running) return
+    const timer = setInterval(async () => {
+      try {
+        const next = await api('GET', 'projects/' + id)
+        if (next.building) return
+        clearInterval(timer); setProject(next); onMe(await api('GET', 'me'))
+      } catch (e) { if (e.status) { clearInterval(timer); onFail(e) } }
+    }, 3000)
+    return () => clearInterval(timer)
+  }, [running, id])
   if (!project) return <main className="home"><p className="muted">Loading…</p></main>
   const act = async (method, action, body) => {
-    setBusy(true)
+    setSending(true)
     try { setProject(await api(method, `projects/${id}/${action}`, body)); return true }
-    catch (e) { onFail(e); return false } finally { setBusy(false) }
+    catch (e) { onFail(e); return false } finally { setSending(false) }
   }
   const build = async (prompt) => {
-    setBusy(true)
+    setSending(true)
     try {
       const out = await api('POST', `projects/${id}/build`, { prompt })
       setProject(out.project); onMe(out.me)
-      if (out.changed.length && tab === 'chat') setTab(window.innerWidth < 900 ? 'chat' : 'preview')
       return true
-    } catch (e) { onFail(e); return false } finally { setBusy(false) }
+    } catch (e) { onFail(e); return false } finally { setSending(false) }
   }
+  const busy = sending || project.building
   const tabs = [['chat', 'Build'], ['preview', 'Preview'], ['files', 'Files'], ['history', 'History']]
   return (
     <main className={'work show-' + tab}>
@@ -856,11 +936,11 @@ node_modules/.bin/vite build --outDir "$OUT/dist" --emptyOutDir
 [ -s "$OUT/dist/index.html" ]
 
 say "Starting the new backend"
-grep -q '^VERIXO_INVITE_CODE=.' "$BACK/.env" 2>/dev/null || set_env VERIXO_INVITE_CODE "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+[ -e "$HOME/verixo-data/verixo.db" ] || grep -q '^VERIXO_INVITE_CODE=.' "$BACK/.env" 2>/dev/null || set_env VERIXO_INVITE_CODE "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 cp "$REPO/server/index.js" "$BACK/server.js"
 node --check "$BACK/server.js"
 restart
-healthy
+healthy '"version":"1.1"'
 
 say "Publishing the new screens"
 chmod -R a+rX "$OUT/dist"
@@ -868,7 +948,7 @@ rm -rf "$WEB"; cp -a "$OUT/dist" "$WEB"; rm -rf "$OUT"
 trap - ERR
 echo "$B" > "$SAFE/latest"
 
-say "DONE. Verixo step 1 is live."
-echo "Your invite code (needed to create an account; share it only with people you trust):"
-echo "    $(grep '^VERIXO_INVITE_CODE=' "$BACK/.env" | cut -d= -f2)"
+say "DONE. Verixo 1.1 is live."
+CODE=$(grep '^VERIXO_INVITE_CODE=' "$BACK/.env" | cut -d= -f2 || true)
+if [ -n "$CODE" ]; then echo "Sign-ups are open with this invite code (keep it private):  $CODE"; else echo "Sign-ups are closed."; fi
 curl -fsS http://127.0.0.1:3000/api/health | grep -q '"ai":true' || echo "The AI key is not set yet. Run:  bash $REPO/verixo-step1.sh key"
