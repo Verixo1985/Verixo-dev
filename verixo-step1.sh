@@ -155,7 +155,7 @@ loadEnv(path.join(__dirname, '.env'));
 
 const num = (v, d) => (Number(v) > 0 ? Number(v) : d);
 const PORT = num(process.env.PORT, 3000);
-const VERSION = '1.10';
+const VERSION = '1.11';
 const DATA = process.env.VERIXO_DATA || path.join(os.homedir(), 'verixo-data');
 const MODEL = process.env.VERIXO_MODEL || 'gpt-6-luna';
 const AI_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
@@ -453,6 +453,8 @@ verixo.json example:
 - Field types: text, longtext, number (min, max), boolean, date, datetime, time, email, phone, url, choice (options), list (of text), user (a member id), users (several member ids), ref (with "to": another collection, stores its record id), file (a PDF or photo up to 10 MB; optional "accept": ["pdf","image"]). Options: required, default, label, read, write.
 - Rules are lists of who is allowed: a role, "members" (anyone signed in), "owner" (who created the record), "field:NAME" (the member stored in that user or users field), "public" (anyone, only for read and create), "nobody", or "via:REF.owner" and "via:REF.NAME", which follow a ref field to another record as it is right now: its creator, or the member in its user field NAME. Every collection needs read, create, update and delete. Give the least access that works, and never make personal details public. "unique" stops exact duplicates, such as two reports for one booking. For times, use "noOverlap" instead.
 - Records that belong to another record, such as messages or reports about a booking, must use "via:" rules, so access always follows the current booking and ends when the carer changes. Never copy the family or carer into them. Example: "messages":{"fields":{"booking":{"type":"ref","to":"bookings","required":true},"text":{"type":"longtext","required":true}},"read":["via:booking.owner","via:booking.carer","admin"],"create":["via:booking.owner","via:booking.carer","admin"],"update":["nobody"],"delete":["admin"]}. A plan or profile that a family shares with its carer works the same way when it has a booking ref.
+- "access" on a collection names people through another matching record, and "access:NAME" then works in any rule of that collection. Use it when the record has no ref to follow. Example: a family keeps one care plan, and only the carer on one of that family's accepted bookings may read it: "carePlans":{"fields":{...},"access":{"bookedCarer":{"collection":"bookings","match":{"owner":"owner"},"member":"carer","equals":{"status":["accepted"]},"until":"date"}},"read":["owner","access:bookedCarer","admin"],...}. "match" pairs a field of the other record with a field of this one; "id" and "owner" work on both sides. "member" is the user field, or "owner", that names the person. "equals" lists the values that count, and access ends by itself when they no longer hold. "until" is an optional date field: access ends after the day following it. Keep one shared record like this and never save copies of it, because copies go out of date.
+- To limit a record with a booking ref to an accepted booking, so that a carer who declined sees nothing, use "access" with "match":{"id":"booking"} in place of "via:booking.carer".
 - "require":{"booking.status":["accepted"]} on a collection lets a record be created only while the record it points to has one of those values. The server enforces all these rules, so no other server-side checks are needed.
 - A field's "write" rule covers creating and changing. Add "change" when fewer people may change it later, such as "change":["admin"] on a booking's date.
 - "transitions" on a choice field says exactly who may move it from which value to which, and replaces "write". New records start at the default. Example: "status":{"type":"choice","options":["requested","assigned","accepted","declined","cancelled"],"default":"requested","transitions":[{"from":["requested","assigned"],"to":["cancelled"],"by":["owner"]},{"from":["requested","declined"],"to":["assigned"],"by":["admin"]},{"from":["assigned"],"to":["accepted","declined"],"by":["field:carer"]}]}. Everyone in "by" also needs the collection's "update" rule.
@@ -1547,7 +1549,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createPreviewApp } from './previewApp.js'
 import { buildPage, entryPage, resolvePath } from './preview.js'
 
-const VERSION = '1.10'
+const VERSION = '1.11'
 async function api(method, path, body) {
   let res
   try {
@@ -2262,6 +2264,7 @@ export function checkManifest(source) {
   const links = []
   let zone = 'UTC'
   if (m.timeZone !== undefined) { try { dayIn(m.timeZone); zone = m.timeZone } catch { errors.push('verixo.json timeZone must be a name such as "Europe/London".') } }
+  let own = null // the "access" rules of the collection being checked
   const rule = (list, where, fields) => {
     if (!Array.isArray(list)) { errors.push(`${where} must be a list such as ["owner"].`); return [] }
     for (const t of list) {
@@ -2271,6 +2274,8 @@ export function checkManifest(source) {
       } else if (typeof t === 'string' && t.startsWith('via:')) {
         if (!fields) errors.push(`${where} cannot use ${t}.`)
         else links.push([where, t, fields])
+      } else if (typeof t === 'string' && t.startsWith('access:')) {
+        if (!fields || !own || !has(own, t.slice(7))) errors.push(`${where} uses ${t}, which that collection's "access" does not define.`)
       } else if (!SPECIAL.includes(t) && !roles.includes(t)) errors.push(`${where} uses an unknown role: ${String(t).slice(0, 40)}.`)
     }
     return list
@@ -2301,6 +2306,18 @@ export function checkManifest(source) {
       fields[key] = { ...f, zone }
     }
     const choices = (o) => isObject(o) && Object.keys(o).length && Object.entries(o).every(([k, l]) => has(fields, k) && Array.isArray(l) && l.length && (fields[k].type !== 'choice' || l.every((x) => (fields[k].options || []).includes(x))))
+    own = {}
+    if (c.access !== undefined && !isObject(c.access)) errors.push(`${at} access must be an object.`)
+    for (const [key, x] of Object.entries(isObject(c.access) ? c.access : {})) {
+      const target = isObject(x) && names.includes(x.collection) && isObject(m.collections[x.collection]) && isObject(m.collections[x.collection].fields) ? m.collections[x.collection].fields : null
+      const type = (k) => (target && has(target, k) ? (typeof target[k] === 'string' ? target[k] : (target[k] || {}).type) : '')
+      const ok = NAME.test(key) && target && (x.member === 'owner' || ['user', 'users'].includes(type(x.member)))
+        && isObject(x.match) && Object.keys(x.match).length && Object.entries(x.match).every(([k, mine]) => (['id', 'owner'].includes(k) || type(k)) && (['id', 'owner'].includes(mine) || has(fields, mine)))
+        && Object.entries(x.equals === undefined ? {} : isObject(x.equals) ? x.equals : { '': 0 }).every(([k, l]) => type(k) && [].concat(l).length && (type(k) !== 'choice' || [].concat(l).every((v) => (target[k].options || []).includes(v))))
+        && (x.until === undefined || type(x.until) === 'date')
+      if (!ok) errors.push(`${at} has an invalid access rule: ${String(key).slice(0, 40)}.`)
+      own[key] = { ...x, zone }
+    }
     const checkExtras = (f, key) => {
       const where = `${at} field ${key}`
       if (f.when !== undefined && !choices(f.when)) errors.push(`${where} has an invalid "when" rule.`)
@@ -2326,9 +2343,9 @@ export function checkManifest(source) {
       for (const k of ['read', 'write', 'change']) if (f[k] !== undefined) rule(f[k], `${at} field ${key} ${k}`, fields)
       checkExtras(f, key, fields)
     }
-    const col = { fields, unique: [], require: [], noOverlap: [] }
+    const col = { fields, unique: [], require: [], noOverlap: [], access: own }
     for (const k of ['read', 'create', 'update', 'delete']) col[k] = c[k] === undefined ? (errors.push(`${at} needs a "${k}" rule.`), []) : rule(c[k], `${at} ${k}`, fields)
-    if (col.create.some((t) => t === 'owner' || String(t).startsWith('field:'))) errors.push(`${at} create can only use "public", "members", roles or "via:".`)
+    if (col.create.some((t) => t === 'owner' || String(t).startsWith('field:'))) errors.push(`${at} create can only use "public", "members", roles, "via:" or "access:".`)
     if (['update', 'delete'].some((k) => col[k].includes('public'))) errors.push(`${at} must not let the public update or delete records.`)
     for (const u of Array.isArray(c.unique) ? c.unique : []) {
       if (!Array.isArray(u) || !u.length || u.some((k) => !has(fields, k))) errors.push(`${at} has an invalid unique rule.`)
@@ -2369,6 +2386,20 @@ export function allowed(rule, user, record, store, col) {
       if (!other) return false
       const v = key === 'owner' ? other.owner : other.data[key]
       return Array.isArray(v) ? v.includes(user.id) : !!v && v === user.id
+    }
+    if (t.startsWith('access:')) {
+      // Someone named on another, matching record, such as the carer on a family's accepted booking.
+      const x = record && store && col && col.access[t.slice(7)]
+      if (!x) return false
+      const at = (r, k) => (k === 'id' ? r.id : k === 'owner' ? r.owner : r.data[k])
+      return store.list(x.collection).some((r) => {
+        const who = at(r, x.member)
+        return (Array.isArray(who) ? who.includes(user.id) : who === user.id)
+          && Object.entries(x.match).every(([k, mine]) => filled(at(r, k)) && at(r, k) === at(record, mine))
+          && Object.entries(x.equals || {}).every(([k, l]) => [].concat(l).includes(r.data[k]))
+          // Access lasts to the end of the following day, so it does not stop in the middle of a night shift.
+          && (!x.until || (filled(r.data[x.until]) && Date.parse(r.data[x.until]) + 86400000 >= Date.parse(dayIn(x.zone))))
+      })
     }
     return user.role === t
   })
@@ -2522,7 +2553,9 @@ export function handle(store, m, user, method, parts, body) {
     for (const k of Object.keys(where)) if (!visible(k)) fail(400, `Unknown field: ${k.slice(0, 40)}`)
     const key = sort.replace(/^-/, ''), down = sort.startsWith('-')
     if (!visible(key)) fail(400, `Unknown field: ${key.slice(0, 40)}`)
-    let rows = store.list(name).filter((r) => allowed(col.read, user, r, store, col)).map((r) => show(store, name, col, r, user))
+    // Nothing changes during a read, so each collection is fetched only once.
+    const seen = new Map(), fast = { ...store, list: (c) => { if (!seen.has(c)) seen.set(c, store.list(c)); return seen.get(c) } }
+    let rows = fast.list(name).filter((r) => allowed(col.read, user, r, fast, col)).map((r) => show(fast, name, col, r, user))
     // Filters run on what this person may see, so they cannot be used to guess hidden fields.
     rows = rows.filter((r) => Object.entries(where).every(([k, want]) => {
       const v = r[k] === undefined ? null : r[k]
@@ -2537,7 +2570,7 @@ export function handle(store, m, user, method, parts, body) {
   if (method === 'POST' && !id) {
     // via: rules in "create" are decided below, once the new record's links are known.
     if (!user && !col.create.includes('public')) fail(401, 'Please sign in.')
-    const byLink = col.create.filter((t) => t.startsWith('via:'))
+    const byLink = col.create.filter((t) => /^(via|access):/.test(t))
     if (!byLink.length) need(col.create)
     if (!isObject(body)) fail(400, 'Invalid request.')
     const data = {}
@@ -2585,7 +2618,7 @@ export function handle(store, m, user, method, parts, body) {
     }
     // Moving a record to another parent needs the same right as creating it there.
     if (Object.keys(col.fields).some((k) => col.fields[k].type === 'ref' && data[k] !== rec.data[k])) {
-      if (col.create.some((t) => t.startsWith('via:'))) need(col.create, { owner: rec.owner, data })
+      if (col.create.some((t) => /^(via|access):/.test(t))) need(col.create, { owner: rec.owner, data })
       checkLinks(store, col, data)
     }
     // A step such as "assigned" can demand that its fields are filled in and still pass their own checks.
@@ -2803,7 +2836,7 @@ cp "$REPO/src/engine.mjs" "$REPO/server/engine.mjs"; cp "$REPO/src/engine.mjs" "
 cp "$REPO/server/index.js" "$BACK/server.js"
 node --check "$BACK/server.js"
 restart
-healthy '"version":"1.10"'
+healthy '"version":"1.11"'
 
 if ! grep -qF "*.$DOMAIN" "$CADDY"; then
   say "Setting up addresses for published sites"
@@ -2824,7 +2857,7 @@ rm -rf "$WEB"; cp -a "$OUT/dist" "$WEB"; rm -rf "$OUT"
 trap - ERR
 echo "$B" > "$SAFE/latest"
 
-say "DONE. Verixo 1.10 is live."
+say "DONE. Verixo 1.11 is live."
 CODE=$(grep '^VERIXO_INVITE_CODE=' "$BACK/.env" | cut -d= -f2 || true)
 if [ -n "$CODE" ]; then echo "Sign-ups are open with this invite code (keep it private):  $CODE"; else echo "Sign-ups are closed."; fi
 curl -fsS http://127.0.0.1:3000/api/health | grep -q '"ai":true' || echo "The AI key is not set yet. Run:  bash $REPO/verixo-step1.sh key"
