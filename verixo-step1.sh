@@ -155,7 +155,7 @@ loadEnv(path.join(__dirname, '.env'));
 
 const num = (v, d) => (Number(v) > 0 ? Number(v) : d);
 const PORT = num(process.env.PORT, 3000);
-const VERSION = '1.6';
+const VERSION = '1.7';
 const DATA = process.env.VERIXO_DATA || path.join(os.homedir(), 'verixo-data');
 const MODEL = process.env.VERIXO_MODEL || 'gpt-6-luna';
 const AI_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
@@ -168,7 +168,7 @@ const SECURE = process.env.VERIXO_INSECURE_COOKIE !== '1';
 const DOMAIN = (process.env.VERIXO_DOMAIN || 'verixo.dev').toLowerCase();
 const COOKIE = SECURE ? '__Host-vx' : 'vx'; // the __Host- prefix stops published sites from setting it
 const SESSION_MS = 30 * 864e5;
-const MAX_FILES = 200, MAX_FILE = 400000, MAX_PROJECT = 3000000, CONTEXT = 200000, KEEP_VERSIONS = 30;
+const MAX_FILES = 200, MAX_FILE = 400000, MAX_PROJECT = 3000000, CONTEXT = 300000, KEEP_VERSIONS = 30;
 
 // ---------- database ----------
 fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
@@ -422,9 +422,11 @@ function checkSize(id) {
 
 // ---------- AI ----------
 const SYSTEM = `You are Verixo Dev AI, an expert software builder working on one project made of many files.
-Reply with a single JSON object: {"message": string, "files": [{"path": string, "content": string}], "delete": [string], "title": string, "next": [{"path": string, "brief": string}]}
+Reply with a single JSON object: {"message": string, "files": [{"path": string, "content": string}], "edits": [{"path": string, "find": string, "replace": string}], "delete": [string], "title": string, "next": [{"path": string, "brief": string}]}
 Rules:
-- "files" holds only files you create or change, each with its COMPLETE new content. Never abbreviate or leave placeholders.
+- "files" holds new files, and files you rewrite, each with its COMPLETE new content. Never abbreviate or leave placeholders.
+- "edits" changes part of an existing file. Prefer it for every file longer than about 150 lines, so nothing else in that file is lost. "find" is text copied exactly from the current file, with enough lines around it to occur only once. "replace" is what goes in its place. Use several edits for several places. Never list the same file in both "files" and "edits". Leave "edits" empty when not needed.
+- The files you are shown are the real and complete state of the project. There is no other copy, build or snapshot, and nobody else is editing it. If something that should exist is not there, it was never built: build it now. Never reply that work is done, or cannot be checked, instead of doing it. Never write reports, checklists or notes as files unless asked.
 - Projects can be real applications with sign-in, roles and a shared database: see "App backend" below. Use it whenever people need accounts, or data must be saved, shared between people or managed. Do not fake these with sample data or localStorage unless asked for a demo.
 - Leave unrelated files alone. Use "delete" only when asked to or when a file is replaced.
 - Unless asked for something else, build websites and browser apps in plain HTML, CSS and JavaScript with index.html as the entry point, relative links, and separate files for css and js.
@@ -488,13 +490,14 @@ Verixo builds websites and full web applications from HTML, CSS and JavaScript f
 Rules:
 - 2 to 15 tasks. Each is one build that produces something visible and working, in an order where later tasks rely on earlier ones.
 - If the project needs accounts or saved data, the first task defines verixo.json with all roles, collections and access rules for the whole project, together with the shared design, navigation, home page, sign up and sign in. Then build one complete workflow per task, such as requesting a booking and seeing your own bookings, or the manager's dashboard. In each "detail", name the role, the collections and the rules that matter.
-- Otherwise the first task builds the shared design, navigation and home page. Later tasks add or extend pages and features. Finish with a task that checks consistency, wording and phone layout across the project.
+- Otherwise the first task builds the shared design, navigation and home page. Later tasks add or extend pages and features. Do not add tasks that only check, test, review or document: Verixo checks every task itself.
 - "title" is under 8 words. "detail" is 2 to 5 plain sentences saying exactly what to build, with the content, behaviour and edge cases that matter.
 - If files already exist, plan only the work that remains.
 - "summary" is 1 to 3 plain sentences saying what the finished project will be. If the goal needs something Verixo cannot build yet, say clearly which parts are left out or simulated, and plan the useful parts it can build.
 - The top-level "title" is a short project name of 2 to 4 words.`;
 
-const SCHEMA = { name: 'build', strict: true, schema: { type: 'object', additionalProperties: false, required: ['message', 'files', 'delete', 'title', 'next'], properties: {
+const SCHEMA = { name: 'build', strict: true, schema: { type: 'object', additionalProperties: false, required: ['message', 'files', 'edits', 'delete', 'title', 'next'], properties: {
+  edits: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['path', 'find', 'replace'], properties: { path: { type: 'string' }, find: { type: 'string' }, replace: { type: 'string' } } } },
   title: { type: 'string' },
   next: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['path', 'brief'], properties: { path: { type: 'string' }, brief: { type: 'string' } } } },
   message: { type: 'string' }, delete: { type: 'array', items: { type: 'string' } },
@@ -540,7 +543,7 @@ async function askJson(messages, schema, onFile = () => {}) {
       if (c.delta && c.delta.content) {
         raw += c.delta.content;
         // A new file starts in the answer: "path":"about.html","content":
-        const seen = /"path"\s*:\s*"([^"\\]{1,200})"\s*,\s*"content"/g; seen.lastIndex = from;
+        const seen = /"path"\s*:\s*"([^"\\]{1,200})"\s*,\s*"(?:content|find)"/g; seen.lastIndex = from;
         for (let m; (m = seen.exec(raw));) { from = seen.lastIndex; onFile(m[1]); }
       }
     };
@@ -558,12 +561,25 @@ async function askJson(messages, schema, onFile = () => {}) {
   if (finish === 'length') throw new Fail(422, 'That was too much for one build. Ask for one part at a time, for example "build the login page first".');
   try { return JSON.parse(raw); } catch { throw new Fail(502, 'The AI sent an unreadable answer. Please try again.'); }
 }
+const PRIORITY = (f) => (f.path === 'verixo.json' ? 0 : /\.(js|mjs)$/i.test(f.path) ? 1 : /\.html?$/i.test(f.path) ? 2 : /\.css$/i.test(f.path) ? 3 : 4);
+const CHECK_SCHEMA = { name: 'check', strict: true, schema: { type: 'object', additionalProperties: false, required: ['tasks'], properties: { tasks: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['number', 'missing'], properties: { number: { type: 'integer' }, missing: { type: 'array', items: { type: 'string' } } } } } } } };
+// Reads the real files and says what each task still lacks. Returns Map(task index -> list of missing things).
+async function missingFrom(p, tasks, numbers, changed = new Set()) {
+  let room = CONTEXT;
+  const left = [], shown = filesOf(p.id).sort((a, b) => (changed.has(b.path) - changed.has(a.path)) || PRIORITY(a) - PRIORITY(b)).filter((f) => { if (f.content.length <= room) { room -= f.content.length; return true; } left.push(f.path); return false; });
+  const out = await askJson([{ role: 'system', content: `You check whether planned work really exists in a project's code. Judge only from the code shown, never from claims, comments or documents. For each task number asked about, list in "missing" each required behaviour that the code does not contain or that clearly cannot work, such as a page with no code to save its form, a collection that verixo.json does not define, a role that has no screen for its job, or an access rule that is wrong. Each item is one short plain sentence saying what is missing. Leave "missing" empty when the task is really built. Ignore style, wording and nice-to-have improvements. Forms marked data-verixo-form, /_verixo/sdk.js, two-step sign-in screens and the activity log are provided by Verixo and count as present. If a file you would need is listed as not shown, do not report it as missing.` },
+    { role: 'user', content: `Files (JSON):\n${JSON.stringify(shown)}${left.length ? `\nNot shown: ${left.join(', ')}` : ''}\n\nTasks:\n${tasks.map((t, n) => (numbers.includes(n) ? `${n + 1}. ${t.title}\n${t.detail}` : '')).filter(Boolean).join('\n\n')}` }], CHECK_SCHEMA);
+  const result = new Map(numbers.map((n) => [n, []]));
+  for (const t of Array.isArray(out.tasks) ? out.tasks : []) if (result.has(t.number - 1)) result.set(t.number - 1, (Array.isArray(t.missing) ? t.missing : []).map((m) => String(m).slice(0, 300)).filter(Boolean).slice(0, 12));
+  return result;
+}
 async function callAI(messages, onFile) {
   const out = await askJson(messages, SCHEMA, onFile);
   const list = (v) => (Array.isArray(v) ? v : []);
   const files = list(out.files).map((f) => ({ path: cleanPath(f && f.path), content: f.content }));
   if (files.some((f) => typeof f.content !== 'string')) throw new Fail(502, 'The AI sent an unreadable answer. Please try again.');
-  return { files, title: String(out.title || '').trim().slice(0, 60), remove: list(out.delete).map(cleanPath), message: String(out.message || 'Done.').slice(0, 8000),
+  const edits = list(out.edits).map((e) => ({ path: cleanPath(e && e.path), find: String(e.find || ''), replace: String(e.replace ?? '') }));
+  return { files, edits, title: String(out.title || '').trim().slice(0, 60), remove: list(out.delete).map(cleanPath), message: String(out.message || 'Done.').slice(0, 8000),
     next: list(out.next).slice(0, 8).map((n) => ({ path: cleanPath(n && n.path), brief: String(n.brief || '').slice(0, 3000) })) };
 }
 // Finds pages without any design and links to files that do not exist.
@@ -627,11 +643,11 @@ async function runBuild(p, prompt, job) {
   for (const f of current) {
     if (f.content.length <= room) { room -= f.content.length; shown.push(f); } else hidden.push(f.path);
   }
-  const history = all('SELECT role, content FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 13', p.id).slice(1).reverse()
+  const history = job.task !== undefined ? [] : all('SELECT role, content FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT 13', p.id).slice(1).reverse()
     .map((m) => ({ role: m.role, content: m.content.slice(0, 4000) }));
   const head = `Today is ${today()}.\nProject: ${p.name}\n`;
   const state = head + `Current files (JSON):\n${JSON.stringify(shown)}` +
-    (hidden.length ? `\nThese files also exist but are not shown. Do not overwrite them: ${hidden.join(', ')}` : '');
+    (hidden.length ? `\nThese files also exist but are too long to show here. Do not change them: ${hidden.join(', ')}` : '');
   const seen = (path) => { if (!job.files.get(path)) job.files.set(path, false); };
   const changed = new Set();
   const save = (files, remove = []) => {
@@ -647,11 +663,25 @@ async function runBuild(p, prompt, job) {
     for (const f of files) { changed.add(f.path); job.files.set(f.path, true); }
   };
 
+  // Turns edits into whole files. An edit whose text is not there exactly once is reported and repaired.
+  const misses = [];
+  const withEdits = (out) => {
+    misses.length = 0;
+    const now = new Map(filesOf(p.id).map((f) => [f.path, f.content])), whole = new Set(out.files.map((f) => f.path)), done = new Map();
+    for (const e of out.edits) {
+      if (whole.has(e.path)) continue;
+      if (hidden.includes(e.path)) throw new Fail(422, 'The AI tried to change a file it could not fully read.');
+      const text = done.has(e.path) ? done.get(e.path) : now.get(e.path), at = text === undefined || !e.find ? -1 : text.indexOf(e.find);
+      if (at < 0 || text.indexOf(e.find, at + 1) >= 0) { misses.push(`${e.path} was not fully changed, because this text was ${at < 0 ? 'not found' : 'found more than once'}: ${JSON.stringify(e.find.slice(0, 200))}. It should have become: ${JSON.stringify(e.replace.slice(0, 1500))}.`); continue; }
+      done.set(e.path, text.slice(0, at) + e.replace + text.slice(at + e.find.length));
+    }
+    return [...out.files, ...[...done].map(([path, content]) => ({ path, content }))];
+  };
   const talk = [{ role: 'system', content: SYSTEM }, ...history, { role: 'user', content: state + '\n\nRequest: ' + prompt }];
   const out = await callAI(talk, seen);
-  const made = new Set(out.files.map((f) => f.path));
-  save(out.files, out.remove.filter((f) => !made.has(f)));
-  if (out.title && out.files.length) run('UPDATE projects SET name = ?, auto = 0 WHERE id = ? AND auto = 1', out.title, p.id);
+  const first = withEdits(out), made = new Set(first.map((f) => f.path));
+  save(first, out.remove.filter((f) => !made.has(f)));
+  if (out.title && first.length) run('UPDATE projects SET name = ?, auto = 0 WHERE id = ? AND auto = 1', out.title, p.id);
   let message = out.message;
 
   const next = out.next.filter((n, i, l) => !made.has(n.path) && l.findIndex((x) => x.path === n.path) === i);
@@ -661,12 +691,12 @@ async function runBuild(p, prompt, job) {
     // Every page writer sees the new files plus the app settings, shared styles and shared scripts.
     const saved = filesOf(p.id), pages = saved.filter((f) => /\.html?$/i.test(f.path));
     let space = 120000;
-    const pattern = JSON.stringify([...saved.filter((f) => f.path === 'verixo.json'), ...saved.filter((f) => made.has(f.path) && f.path !== 'verixo.json'), ...saved.filter((f) => !made.has(f.path) && /\.(css|js)$/i.test(f.path)), ...(out.files.some((f) => /\.html?$/i.test(f.path)) ? [] : pages.slice(0, 1))]
+    const pattern = JSON.stringify([...saved.filter((f) => f.path === 'verixo.json'), ...saved.filter((f) => made.has(f.path) && f.path !== 'verixo.json'), ...saved.filter((f) => !made.has(f.path) && /\.(css|js)$/i.test(f.path)), ...(first.some((f) => /\.html?$/i.test(f.path)) ? [] : pages.slice(0, 1))]
       .filter((f) => (space -= f.content.length) > 0));
     const site = next.map((n) => n.path).join(', ');
-    const failed = [];
+    const failed = [], old = new Map(saved.map((f) => [f.path, f.content]));
     await Promise.all(next.map(async (n) => {
-      const ask = `${head}The original request: ${prompt}\n\nFinished files to match (JSON):\n${pattern}\n\nWrite only ${n.path}, complete, reusing the same header, navigation, footer, stylesheet and classes. Other pages being written now: ${site}. If you need extra styles, put them in a <style> element in this page. Return just this one file, with "next" and "delete" empty.\nBrief: ${n.brief}`;
+      const ask = `${head}The original request: ${prompt}\n\nFinished files to match (JSON):\n${pattern}\n\nWrite only ${n.path}, complete, reusing the same header, navigation, footer, stylesheet and classes. Other pages being written now: ${site}. If you need extra styles, put them in a <style> element in this page. Return just this one file, with "next", "edits" and "delete" empty.\nBrief: ${n.brief}${old.has(n.path) ? `\n\nThis page already exists. Keep everything in it that works and add what the brief asks. Its current content:\n${old.get(n.path)}` : ''}`;
       try {
         const page = await callAI([{ role: 'system', content: SYSTEM }, { role: 'user', content: ask }]);
         const file = page.files.find((f) => f.path === n.path) || (page.files.length === 1 && { path: n.path, content: page.files[0].content });
@@ -679,18 +709,19 @@ async function runBuild(p, prompt, job) {
   }
 
   const now = () => new Map(filesOf(p.id).map((f) => [f.path, f.content]));
-  const check = () => problems(now(), changed).filter((x) => ![...job.failed].some((f) => x.includes(`links to ${f},`)));
+  const check = () => [...misses, ...problems(now(), changed)].filter((x) => ![...job.failed].some((f) => x.includes(`links to ${f},`)));
   let bad = check();
   for (let round = 0; round < 2 && bad.length; round++) {
     job.stage = 'fixing';
     try {
       const files = now(), names = new Set([...changed, ...[...files.keys()].filter((f) => bad.some((b) => b.startsWith(f + ' '))), ...(files.has('verixo.json') ? ['verixo.json'] : [])]);
       const parts = [...names].filter((path) => files.has(path) && !hidden.includes(path)).map((path) => ({ path, content: files.get(path) }));
-      const fix = await callAI([{ role: 'system', content: SYSTEM }, { role: 'user', content: `${head}The original request: ${prompt}\n\nFiles you just wrote (JSON):\n${JSON.stringify(parts)}\n\nAn automatic check found these problems in your work:\n- ${bad.join('\n- ')}\nFix all of them. Return only the files you add or change, each complete, with "next" empty.` }], seen);
-      save(fix.files);
+      const fix = await callAI([{ role: 'system', content: SYSTEM }, { role: 'user', content: `${head}The original request: ${prompt}\n\nFiles you just wrote (JSON):\n${JSON.stringify(parts)}\n\nAn automatic check found these problems in your work:\n- ${bad.join('\n- ')}\nFix all of them. Return only what you add or change, with "next" empty.` }], seen);
+      save(withEdits(fix));
       bad = check();
     } catch (e) { console.error('Repair failed:', e.message); break; }
   }
+  job.changed = changed;
   if (bad.length) message += '\n\nStill to fix:\n- ' + bad.slice(0, 5).join('\n- ');
   return message;
 }
@@ -726,12 +757,23 @@ async function runPlan(p, userId, only, refund) {
     const task = plan.tasks[i], stop = building.get(p.id).stop;
     const job = newJob({ label: `Task ${i + 1} of ${plan.tasks.length}: ${task.title}`, task: i, stop });
     building.set(p.id, job);
-    const prompt = `The overall goal: ${plan.goal}\n\nThe agreed plan:\n${plan.tasks.map((t, n) => `${n + 1}. ${t.title}${t.done ? ' (done)' : n === i ? ' (do this now)' : ''}`).join('\n')}\n\nDo only task ${i + 1} now, completely, and keep everything already built working.\n${task.title}\n${task.detail}`;
-    const ok = await buildOnce(p, prompt, job, refund);
+    const prompt = `The overall goal: ${plan.goal}\n\nThe agreed plan:\n${plan.tasks.map((t, n) => `${n + 1}. ${t.title}${n < i ? ' (earlier)' : n === i ? ' (do this now)' : ''}`).join('\n')}\n\nBuild task ${i + 1} now, completely, and keep everything already built working. If it needs something from an earlier task that the files do not contain, build that too.\n${task.title}\n${task.detail}`;
+    let ok = await buildOnce(p, prompt, job, refund), missing = [], current = job;
+    // An answer is not proof: read the files, and go back for anything that is not there.
+    for (let round = 0; ok; round++) {
+      current.stage = 'checking';
+      try { missing = (await missingFrom(p, plan.tasks, [i], current.changed)).get(i); }
+      catch (e) { console.error('Check failed:', e.message); missing = job.saved ? [] : ['Nothing was built for this task.']; }
+      if (!missing.length || round === 2) break;
+      current = newJob({ label: `Task ${i + 1}: finishing ${missing.length} missing ${missing.length > 1 ? 'parts' : 'part'}`, task: i, stop: building.get(p.id).stop });
+      building.set(p.id, current);
+      ok = await buildOnce(p, `${prompt}\n\nA check of the real files found that this is still missing:\n- ${missing.join('\n- ')}\nBuild all of it now.`, current, () => {});
+    }
     const now = planFor(p.id);
     if (!now) return;
-    if (ok) now.tasks[i].done = true;
-    savePlan(p.id, now.tasks, ok ? '' : 'Paused, because the last task did not finish. Try again or edit the task.');
+    if (ok && !missing.length) now.tasks[i].done = true;
+    else ok = false;
+    savePlan(p.id, now.tasks, ok ? '' : missing.length ? `Paused. Task ${i + 1} is not finished. Still missing: ${missing.slice(0, 4).join(' ')} Continue to try again, or edit the task.` : 'Paused, because the last task did not finish. Try again or edit the task.');
     if (!ok) return;
   }
 }
@@ -948,7 +990,7 @@ const routes = {
     inBackground(p, u.id, async () => {
       try {
         const files = filesOf(p.id);
-        const out = await askJson([{ role: 'system', content: PLANNER }, { role: 'user', content: `Today is ${today()}.\nProject: ${p.name}\nExisting files: ${files.map((f) => `${f.path} (${f.content.length} characters)`).join(', ') || 'none'}\n\nGoal: ${goal}` }], PLAN_SCHEMA);
+        const out = await askJson([{ role: 'system', content: PLANNER }, { role: 'user', content: `Today is ${today()}.\nProject: ${p.name}\nExisting files: ${files.map((f) => `${f.path} (${f.content.length} characters)`).join(', ') || 'none'}\n${files.filter((f) => f.path === 'verixo.json').map((f) => `Current verixo.json:\n${f.content}\n`).join('')}\nGoal: ${goal}` }], PLAN_SCHEMA);
         const tasks = (Array.isArray(out.tasks) ? out.tasks : []).slice(0, 16).map((t) => ({ title: String(t.title || '').trim().slice(0, 120), detail: String(t.detail || '').trim().slice(0, 3000), done: false })).filter((t) => t.title);
         if (!tasks.length) throw new Fail(502, 'The AI did not return a plan. Please try again.');
         run('INSERT INTO plans VALUES(?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET goal = excluded.goal, summary = excluded.summary, tasks = excluded.tasks, note = excluded.note, created = excluded.created', p.id, goal, String(out.summary || '').slice(0, 2000), JSON.stringify(tasks), '', Date.now());
@@ -959,6 +1001,29 @@ const routes = {
         if (!(e instanceof Fail)) console.error(e);
         if (e.refund) refund();
         say(p.id, 'assistant', 'I could not make a plan. ' + reason(e));
+      }
+    });
+    return { project: view(project()), me: profile(u) };
+  },
+  'POST projects/:id/plan-check': ({ user, project }) => {
+    const u = user(), p = project(), plan = planFor(p.id);
+    if (!process.env.OPENAI_API_KEY) throw new Fail(503, 'The AI key is not set up yet.');
+    if (!plan || !plan.tasks.some((t) => t.done)) throw new Fail(400, 'There are no finished tasks to check.');
+    idle(p);
+    const refund = takeCredit(u.id);
+    building.set(p.id, newJob({ stage: 'checking' }));
+    say(p.id, 'user', 'Check the finished tasks'); touch(p.id);
+    inBackground(p, u.id, async () => {
+      try {
+        const found = await missingFrom(p, plan.tasks, plan.tasks.flatMap((t, n) => (t.done ? [n] : [])));
+        const open = [...found].filter(([, m]) => m.length);
+        // Tasks that are not really built go back on the list, in their original order.
+        savePlan(p.id, plan.tasks.map((t, n) => (found.has(n) && found.get(n).length ? { ...t, done: false } : t)), '');
+        say(p.id, 'assistant', open.length ? `I read the real files. ${open.length} of ${found.size} finished tasks ${open.length > 1 ? 'are' : 'is'} not complete:\n\n${open.map(([n, m]) => `${n + 1}. ${plan.tasks[n].title}\n- ${m.slice(0, 4).join('\n- ')}`).join('\n\n')}\n\nThey are back on your plan. Continue the plan to build them.` : 'I read the real files. Every finished task is there. Now try it in Preview.');
+      } catch (e) {
+        if (!(e instanceof Fail)) console.error(e);
+        if (e.refund) refund();
+        say(p.id, 'assistant', 'I could not check the plan. ' + reason(e));
       }
     });
     return { project: view(project()), me: profile(u) };
@@ -1463,7 +1528,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createPreviewApp } from './previewApp.js'
 import { buildPage, entryPage, resolvePath } from './preview.js'
 
-const VERSION = '1.6'
+const VERSION = '1.7'
 async function api(method, path, body) {
   let res
   try {
@@ -1690,7 +1755,7 @@ function Publish({ project, me, busy, act, onFail }) {
   )
 }
 
-const STAGES = { planning: 'Making a plan', reading: 'Reading your project', start: 'Designing and writing the first files', pages: 'Writing the other pages, all at once', fixing: 'Checking and fixing' }
+const STAGES = { planning: 'Making a plan', reading: 'Reading your project', start: 'Designing and writing the first files', pages: 'Writing the other pages, all at once', fixing: 'Checking and fixing', checking: 'Checking that the work is really there' }
 function Progress({ project, onPreview }) {
   const p = project.progress
   const ready = p && p.files.some((f) => f.done && /\.html?$/i.test(f.path))
@@ -1703,7 +1768,7 @@ function Progress({ project, onPreview }) {
   )
 }
 
-function Plan({ project, busy, act, onRun }) {
+function Plan({ project, busy, act, onRun, onCheck }) {
   const { plan, progress } = project
   const [edit, setEdit] = useState(null)
   const left = plan.tasks.filter((t) => !t.done), done = plan.tasks.length - left.length
@@ -1739,12 +1804,13 @@ function Plan({ project, busy, act, onRun }) {
           <button className="primary" disabled={busy} onClick={() => onRun(false)}>{done ? 'Continue' : 'Build all'} · {plural(left.length, 'build')}</button>
           <div className="row"><button disabled={busy} onClick={() => onRun(true)}>Next task only</button><button disabled={busy} onClick={() => setEdit(left.map(({ title, detail }) => ({ title, detail })))}>Edit</button></div>
         </>}
+      {!running && done > 0 && <button disabled={busy} onClick={onCheck}>Check the finished tasks are really built · 1 build</button>}
       {!running && <button className="link danger" disabled={busy} onClick={() => window.confirm('Remove this plan? Everything already built stays.') && act('DELETE', 'plan')}>Remove plan</button>}
     </div>
   )
 }
 
-function Chat({ project, busy, act, onBuild, onRun, onPreview }) {
+function Chat({ project, busy, act, onBuild, onRun, onCheck, onPreview }) {
   const [text, setText] = useState('')
   const end = useRef(null)
   useEffect(() => { end.current?.scrollIntoView({ block: 'end' }) }, [project.messages.length, busy, project.progress?.files.length])
@@ -1758,7 +1824,7 @@ function Chat({ project, busy, act, onBuild, onRun, onPreview }) {
       <div className="log" aria-live="polite">
         {!project.messages.length && !busy && <div className="empty"><p>What should Verixo build?</p><p className="muted">Build makes it straight away. Plan first splits a larger project into tasks you approve.</p></div>}
         {project.messages.map((m) => <p key={m.id} className={'msg ' + m.role}>{m.content}</p>)}
-        {project.plan && !(busy && project.progress?.stage === 'planning') && <Plan key={project.plan.goal + project.plan.tasks.length} project={project} busy={busy} act={act} onRun={onRun} />}
+        {project.plan && !(busy && project.progress?.stage === 'planning') && <Plan key={project.plan.goal + project.plan.tasks.length} project={project} busy={busy} act={act} onRun={onRun} onCheck={onCheck} />}
         {busy && <Progress project={project} onPreview={onPreview} />}
         <div ref={end} />
       </div>
@@ -1980,7 +2046,7 @@ function Workspace({ id, me, onBack, onMe, onFail }) {
       <nav className="tabs">
         {tabs.map(([key, label]) => <button key={key} className={'t-' + key} aria-current={tab === key} onClick={() => setTab(key)}>{label}</button>)}
       </nav>
-      <section className="left"><Chat project={project} busy={busy} act={act} onBuild={build} onRun={(only) => build('', 'plan-run', { only })} onPreview={() => setTab('preview')} /></section>
+      <section className="left"><Chat project={project} busy={busy} act={act} onBuild={build} onRun={(only) => build('', 'plan-run', { only })} onCheck={() => build('', 'plan-check', {})} onPreview={() => setTab('preview')} /></section>
       <section className="right">
         <div hidden={tab !== 'preview' && tab !== 'chat'}><Preview files={project.files} /></div>
         <div hidden={tab !== 'files'}><Files project={project} busy={busy} act={act} /></div>
@@ -2574,7 +2640,7 @@ cp "$REPO/src/engine.mjs" "$REPO/server/engine.mjs"; cp "$REPO/src/engine.mjs" "
 cp "$REPO/server/index.js" "$BACK/server.js"
 node --check "$BACK/server.js"
 restart
-healthy '"version":"1.6"'
+healthy '"version":"1.7"'
 
 if ! grep -qF "*.$DOMAIN" "$CADDY"; then
   say "Setting up addresses for published sites"
@@ -2595,7 +2661,7 @@ rm -rf "$WEB"; cp -a "$OUT/dist" "$WEB"; rm -rf "$OUT"
 trap - ERR
 echo "$B" > "$SAFE/latest"
 
-say "DONE. Verixo 1.6 is live."
+say "DONE. Verixo 1.7 is live."
 CODE=$(grep '^VERIXO_INVITE_CODE=' "$BACK/.env" | cut -d= -f2 || true)
 if [ -n "$CODE" ]; then echo "Sign-ups are open with this invite code (keep it private):  $CODE"; else echo "Sign-ups are closed."; fi
 curl -fsS http://127.0.0.1:3000/api/health | grep -q '"ai":true' || echo "The AI key is not set yet. Run:  bash $REPO/verixo-step1.sh key"
