@@ -155,7 +155,7 @@ loadEnv(path.join(__dirname, '.env'));
 
 const num = (v, d) => (Number(v) > 0 ? Number(v) : d);
 const PORT = num(process.env.PORT, 3000);
-const VERSION = '1.8';
+const VERSION = '1.9';
 const DATA = process.env.VERIXO_DATA || path.join(os.homedir(), 'verixo-data');
 const MODEL = process.env.VERIXO_MODEL || 'gpt-6-luna';
 const AI_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
@@ -454,6 +454,9 @@ verixo.json example:
 - Rules are lists of who is allowed: a role, "members" (anyone signed in), "owner" (who created the record), "field:NAME" (the member stored in that user or users field), "public" (anyone, only for read and create), "nobody", or "via:REF.owner" and "via:REF.NAME", which follow a ref field to another record as it is right now: its creator, or the member in its user field NAME. Every collection needs read, create, update and delete. Give the least access that works, and never make personal details public. "unique" stops duplicates such as double bookings.
 - Records that belong to another record, such as messages or reports about a booking, must use "via:" rules, so access always follows the current booking and ends when the carer changes. Never copy the family or carer into them. Example: "messages":{"fields":{"booking":{"type":"ref","to":"bookings","required":true},"text":{"type":"longtext","required":true}},"read":["via:booking.owner","via:booking.carer","admin"],"create":["via:booking.owner","via:booking.carer","admin"],"update":["nobody"],"delete":["admin"]}. A plan or profile that a family shares with its carer works the same way when it has a booking ref.
 - "require":{"booking.status":["accepted"]} on a collection lets a record be created only while the record it points to has one of those values. The server enforces all these rules, so no other server-side checks are needed.
+- A field's "write" rule covers creating and changing. Add "change" when fewer people may change it later, such as "change":["admin"] on a booking's date.
+- "transitions" on a choice field says exactly who may move it from which value to which, and replaces "write". New records start at the default. Example: "status":{"type":"choice","options":["requested","assigned","accepted","declined","cancelled"],"default":"requested","transitions":[{"from":["requested","assigned"],"to":["cancelled"],"by":["owner"]},{"from":["requested","declined"],"to":["assigned"],"by":["admin"]},{"from":["assigned"],"to":["accepted","declined"],"by":["field:carer"]}]}. Everyone in "by" also needs the collection's "update" rule.
+- On a user field, "role":["carer"] limits who can be chosen, and "needs" demands approved records: "carer":{"type":"user","write":["admin"],"role":["carer"],"needs":{"collection":"carerChecks","member":"carer","equals":{"status":"approved"},"notExpired":"expires","each":{"field":"kind","values":["dbs","rightToWork"]}}}. The server refuses anyone without them and the error names what is missing.
 - A file field reads as null or {id,name,size,type,url}. Put <input type="file" accept="application/pdf,image/jpeg,image/png,image/webp"> in a form and pass the chosen File as the field's value to create or update: it is uploaded automatically. Only people who can read the record and field can open the file. Show it with a button that calls verixo.openFile(record.certificate). Uploading needs sign-in. Give certificates and identity documents a strict "read" rule on the field, normally only the person and the staff who check them. Never let the public read them.
 - "security":{"twoStep":["admin","coordinator"]} lists the roles that must use two-step sign-in with an authenticator app. Managers must by default. Add every role that sees other people's private details. Verixo shows the code and setup screens itself. Give signed-in members a "Sign-in security" button that calls verixo.security().
 - The server writes an activity log by itself: accounts created, sign-ins, role changes, and every record created, changed or deleted and file opened. Nobody can edit it. Never build your own log collection. Managers read it with verixo.activity({limit:50,before:lastId}), which gives {items:[{id,at,name,role,action,area,target,detail}]}.
@@ -508,10 +511,11 @@ const SCHEMA = { name: 'build', strict: true, schema: { type: 'object', addition
 const EFFORT = process.env.VERIXO_EFFORT || 'low';
 let sendEffort = !/^gpt-4/.test(MODEL);
 const who = new AsyncLocalStorage();
+const harder = new AsyncLocalStorage();
 async function openStream(messages, schema) {
   const payload = { model: MODEL, stream: true, stream_options: { include_usage: true }, response_format: { type: 'json_schema', json_schema: schema }, messages };
   if (!/^gpt-4/.test(MODEL)) payload.max_completion_tokens = 60000;
-  if (sendEffort) payload.reasoning_effort = EFFORT;
+  if (sendEffort) payload.reasoning_effort = harder.getStore() || EFFORT;
   const r = await fetch(AI_URL + '/chat/completions', {
     method: 'POST', signal: AbortSignal.timeout(600000),
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.OPENAI_API_KEY },
@@ -567,10 +571,11 @@ const PRIORITY = (f) => (f.path === 'verixo.json' ? 0 : /\.(js|mjs)$/i.test(f.pa
 const CHECK_SCHEMA = { name: 'check', strict: true, schema: { type: 'object', additionalProperties: false, required: ['tasks'], properties: { tasks: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['number', 'missing'], properties: { number: { type: 'integer' }, missing: { type: 'array', items: { type: 'string' } } } } } } } };
 // Reads the real files and says what each task still lacks. Returns Map(task index -> list of missing things).
 async function missingFrom(p, tasks, numbers, changed = new Set()) {
+  const later = tasks.map((t, n) => (!numbers.includes(n) && !t.done && n > Math.min(...numbers) ? `${n + 1}. ${t.title}\n${t.detail}` : '')).filter(Boolean);
   let room = CONTEXT;
   const left = [], shown = filesOf(p.id).sort((a, b) => (changed.has(b.path) - changed.has(a.path)) || PRIORITY(a) - PRIORITY(b)).filter((f) => { if (f.content.length <= room) { room -= f.content.length; return true; } left.push(f.path); return false; });
-  const out = await askJson([{ role: 'system', content: `You check whether planned work really exists in a project's code. Judge only from the code shown, never from claims, comments or documents. For each task number asked about, list in "missing" each required behaviour that the code does not contain or that clearly cannot work, such as a page with no code to save its form, a collection that verixo.json does not define, a role that has no screen for its job, or an access rule that is wrong. Each item is one short plain sentence saying what is missing. Leave "missing" empty when the task is really built. Ignore style, wording and nice-to-have improvements. Forms marked data-verixo-form, /_verixo/sdk.js, two-step sign-in screens and the activity log are provided by Verixo and count as present. If a file you would need is listed as not shown, do not report it as missing.` },
-    { role: 'user', content: `Files (JSON):\n${JSON.stringify(shown)}${left.length ? `\nNot shown: ${left.join(', ')}` : ''}\n\nTasks:\n${tasks.map((t, n) => (numbers.includes(n) ? `${n + 1}. ${t.title}\n${t.detail}` : '')).filter(Boolean).join('\n\n')}` }], CHECK_SCHEMA);
+  const out = await askJson([{ role: 'system', content: `You check whether planned work really exists in a project's code. Judge only from the code shown, never from claims, comments or documents. For each task number asked about, list in "missing" each required behaviour that the code does not contain or that clearly cannot work, such as a page with no code to save its form, a collection that verixo.json does not define, a role that has no screen for its job, or an access rule that is wrong. verixo.json rules are enforced by the server, including transitions, needs, require and via: rules, so never ask for other server code. Each item is one short plain sentence saying what is missing. Leave "missing" empty when the task is really built. Ignore style, wording and nice-to-have improvements. Forms marked data-verixo-form, /_verixo/sdk.js, two-step sign-in screens and the activity log are provided by Verixo and count as present. If a file you would need is listed as not shown, do not report it as missing.` },
+    { role: 'user', content: `Files (JSON):\n${JSON.stringify(shown)}${left.length ? `\nNot shown: ${left.join(', ')}` : ''}\n\nTasks:\n${tasks.map((t, n) => (numbers.includes(n) ? `${n + 1}. ${t.title}\n${t.detail}` : '')).filter(Boolean).join('\n\n')}${later.length ? `\n\nPlanned for later, so never report any of this as missing now, even if a task above mentions it:\n${later.join('\n\n')}` : ''}` }], CHECK_SCHEMA);
   const result = new Map(numbers.map((n) => [n, []]));
   for (const t of Array.isArray(out.tasks) ? out.tasks : []) if (result.has(t.number - 1)) result.set(t.number - 1, (Array.isArray(t.missing) ? t.missing : []).map((m) => String(m).slice(0, 300)).filter(Boolean).slice(0, 12));
   return result;
@@ -766,10 +771,10 @@ async function runPlan(p, userId, only, refund) {
       current.stage = 'checking';
       try { missing = (await missingFrom(p, plan.tasks, [i], current.changed)).get(i); }
       catch (e) { console.error('Check failed:', e.message); missing = job.saved ? [] : ['Nothing was built for this task.']; }
-      if (!missing.length || round === 2) break;
+      if (!missing.length || round === 3) break;
       current = newJob({ label: `Task ${i + 1}: finishing ${missing.length} missing ${missing.length > 1 ? 'parts' : 'part'}`, task: i, stop: building.get(p.id).stop });
       building.set(p.id, current);
-      ok = await buildOnce(p, `${prompt}\n\nA check of the real files found that this is still missing:\n- ${missing.join('\n- ')}\nBuild all of it now.`, current, () => {});
+      ok = await harder.run('medium', () => buildOnce(p, `${prompt}\n\nA check of the real files found that this is still missing:\n- ${missing.join('\n- ')}\nBuild all of it now, with its rules in verixo.json and its screens.`, current, () => {}));
     }
     const now = planFor(p.id);
     if (!now) return;
@@ -1530,7 +1535,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createPreviewApp } from './previewApp.js'
 import { buildPage, entryPage, resolvePath } from './preview.js'
 
-const VERSION = '1.8'
+const VERSION = '1.9'
 async function api(method, path, body) {
   let res
   try {
@@ -2276,7 +2281,27 @@ export function checkManifest(source) {
       if (f.type === 'file' && f.accept !== undefined && (!Array.isArray(f.accept) || !f.accept.length || f.accept.some((a) => !['pdf', 'image'].includes(a)))) errors.push(`${at} field ${key} accept can only list "pdf" and "image".`)
       fields[key] = f
     }
-    for (const [key, f] of Object.entries(fields)) for (const k of ['read', 'write']) if (f[k] !== undefined) rule(f[k], `${at} field ${key} ${k}`, fields)
+    const checkExtras = (f, key) => {
+      const where = `${at} field ${key}`
+      if (f.transitions !== undefined) {
+        if (f.type !== 'choice' || !Array.isArray(f.transitions) || !f.transitions.length) errors.push(`${where} transitions must be a list on a choice field.`)
+        else for (const t of f.transitions) {
+          const ok = (l, any) => Array.isArray(l) && l.length && l.every((x) => (any && x === '*') || (f.options || []).includes(x))
+          if (!isObject(t) || !ok(t.from, true) || !ok(t.to)) errors.push(`${where} has a transition whose "from" or "to" is not one of its options.`)
+          else rule(t.by, `${where} transition`, fields)
+        }
+        if (!(f.options || []).includes(f.default)) errors.push(`${where} needs a default, because it has transitions.`)
+      }
+      if (f.role !== undefined && (!['user', 'users'].includes(f.type) || !Array.isArray(f.role) || !f.role.length || f.role.some((r) => !roles.includes(r)))) errors.push(`${where} role must be a list of roles on a user field.`)
+      if (f.needs !== undefined) {
+        const n = f.needs, target = isObject(n) && isObject(m.collections[n.collection]) ? m.collections[n.collection].fields : null, known = (k) => isObject(target) && has(target, k)
+        if (!['user', 'users'].includes(f.type) || !target || !(n.member === 'owner' || known(n.member)) || !Object.keys(isObject(n.equals) ? n.equals : {}).every(known) || (n.notExpired !== undefined && !known(n.notExpired)) || (n.each !== undefined && !(isObject(n.each) && known(n.each.field) && Array.isArray(n.each.values) && n.each.values.length))) errors.push(`${where} has an invalid "needs" rule.`)
+      }
+    }
+    for (const [key, f] of Object.entries(fields)) {
+      for (const k of ['read', 'write', 'change']) if (f[k] !== undefined) rule(f[k], `${at} field ${key} ${k}`, fields)
+      checkExtras(f, key, fields)
+    }
     const col = { fields, unique: [], require: [] }
     for (const k of ['read', 'create', 'update', 'delete']) col[k] = c[k] === undefined ? (errors.push(`${at} needs a "${k}" rule.`), []) : rule(c[k], `${at} ${k}`, fields)
     if (col.create.some((t) => t === 'owner' || String(t).startsWith('field:'))) errors.push(`${at} create can only use "public", "members", roles or "via:".`)
@@ -2318,6 +2343,16 @@ export function allowed(rule, user, record, store, col) {
   })
 }
 
+// A member field can demand a role, and approved, in-date records such as background checks.
+function checkMember(store, f, label, id) {
+  const person = store.user(id)
+  if (f.role && !f.role.includes(person.role)) fail(400, `${person.name} cannot be chosen for ${label}.`)
+  if (!f.needs) return
+  const n = f.needs, today = new Date().toISOString().slice(0, 10)
+  const good = store.list(n.collection).filter((r) => (n.member === 'owner' ? r.owner : r.data[n.member]) === id && Object.entries(n.equals || {}).every(([k, v]) => r.data[k] === v) && (!n.notExpired || String(r.data[n.notExpired] || '') >= today))
+  const missing = n.each ? n.each.values.filter((v) => !good.some((r) => r.data[n.each.field] === v)) : good.length ? [] : ['approval']
+  if (missing.length) fail(409, `${person.name} cannot be chosen for ${label} yet. Missing or expired: ${missing.join(', ')}.`)
+}
 function cleanValue(store, key, f, v, user, recordId) {
   const label = f.label || key.replace(/([A-Z])/g, ' $1').replace(/_/g, ' ').toLowerCase()
   if (v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length && f.required)) {
@@ -2338,8 +2373,8 @@ function cleanValue(store, key, f, v, user, recordId) {
     case 'datetime': { const s = str(40); return Number.isNaN(Date.parse(s)) ? bad() : s }
     case 'choice': return f.options.includes(v) ? v : bad()
     case 'list': if (!Array.isArray(v) || v.length > 100 || v.some((x) => typeof x !== 'string' || x.length > 500)) bad(); return v
-    case 'user': if (typeof v !== 'string' || !store.user(v)) bad(); return v
-    case 'users': if (!Array.isArray(v) || v.length > 50 || v.some((x) => typeof x !== 'string' || !store.user(x))) bad(); return [...new Set(v)]
+    case 'user': if (typeof v !== 'string' || !store.user(v)) bad(); checkMember(store, f, label, v); return v
+    case 'users': if (!Array.isArray(v) || v.length > 50 || v.some((x) => typeof x !== 'string' || !store.user(x))) bad(); v.forEach((x) => checkMember(store, f, label, x)); return [...new Set(v)]
     case 'ref': if (typeof v !== 'string' || !store.get(f.to, v)) bad(); return v
     case 'file': {
       const id = isObject(v) ? v.id : v, info = typeof id === 'string' && store.file(id)
@@ -2365,6 +2400,7 @@ const show = (store, name, col, rec, user) => {
   for (const [k, f] of Object.entries(col.fields)) if (!f.read || allowed(f.read, user, rec, store, col)) out[k] = f.type === 'file' ? showFile(store, name, rec, k) : has(rec.data, k) ? rec.data[k] : null
   return out
 }
+const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
 const checkLinks = (store, col, data) => {
   for (const [ref, key, list] of col.require) {
     const other = data[ref] && store.get(col.fields[ref].to, data[ref])
@@ -2440,7 +2476,7 @@ export function handle(store, m, user, method, parts, body) {
     for (const [k, f] of Object.entries(col.fields)) if (f.type === 'ref' && typeof body[k] === 'string') mine.data[k] = body[k]
     if (byLink.length) need(col.create, mine)
     for (const [k, f] of Object.entries(col.fields)) {
-      const open = !f.write || allowed(f.write, user, mine, store, col)
+      const open = !f.transitions && (!f.write || allowed(f.write, user, mine, store, col))
       const v = open && has(body, k) && body[k] !== '' && body[k] !== null ? body[k] : f.default
       data[k] = cleanValue(store, k, open ? f : { ...f, required: false }, v, user)
     }
@@ -2466,7 +2502,11 @@ export function handle(store, m, user, method, parts, body) {
     for (const [k, v] of Object.entries(isObject(body) ? body : {})) {
       const f = has(col.fields, k) && col.fields[k]
       if (!f) fail(400, `Unknown field: ${k.slice(0, 40)}`)
-      if (f.write && !allowed(f.write, user, rec, store, col)) fail(403, `You cannot change ${k}.`)
+      if (same(rec.data[k], v)) continue // sending a value back unchanged is always fine
+      const who = f.change || f.write
+      if (f.transitions) {
+        if (!f.transitions.some((t) => (t.from.includes('*') || t.from.includes(rec.data[k])) && t.to.includes(v) && allowed(t.by, user, rec, store, col))) fail(403, `${k} cannot be changed from ${rec.data[k]} to ${String(v).slice(0, 40)}.`)
+      } else if (who && !allowed(who, user, rec, store, col)) fail(403, `You cannot change ${k}.`)
       data[k] = cleanValue(store, k, f, v, user, rec.id)
     }
     // Moving a record to another parent needs the same right as creating it there.
@@ -2680,7 +2720,7 @@ cp "$REPO/src/engine.mjs" "$REPO/server/engine.mjs"; cp "$REPO/src/engine.mjs" "
 cp "$REPO/server/index.js" "$BACK/server.js"
 node --check "$BACK/server.js"
 restart
-healthy '"version":"1.8"'
+healthy '"version":"1.9"'
 
 if ! grep -qF "*.$DOMAIN" "$CADDY"; then
   say "Setting up addresses for published sites"
@@ -2701,7 +2741,7 @@ rm -rf "$WEB"; cp -a "$OUT/dist" "$WEB"; rm -rf "$OUT"
 trap - ERR
 echo "$B" > "$SAFE/latest"
 
-say "DONE. Verixo 1.8 is live."
+say "DONE. Verixo 1.9 is live."
 CODE=$(grep '^VERIXO_INVITE_CODE=' "$BACK/.env" | cut -d= -f2 || true)
 if [ -n "$CODE" ]; then echo "Sign-ups are open with this invite code (keep it private):  $CODE"; else echo "Sign-ups are closed."; fi
 curl -fsS http://127.0.0.1:3000/api/health | grep -q '"ai":true' || echo "The AI key is not set yet. Run:  bash $REPO/verixo-step1.sh key"
