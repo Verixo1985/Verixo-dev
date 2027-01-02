@@ -155,7 +155,7 @@ loadEnv(path.join(__dirname, '.env'));
 
 const num = (v, d) => (Number(v) > 0 ? Number(v) : d);
 const PORT = num(process.env.PORT, 3000);
-const VERSION = '1.9';
+const VERSION = '1.10';
 const DATA = process.env.VERIXO_DATA || path.join(os.homedir(), 'verixo-data');
 const MODEL = process.env.VERIXO_MODEL || 'gpt-6-luna';
 const AI_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
@@ -451,11 +451,15 @@ verixo.json example:
 - "signup.roles" are the roles people may choose when they sign up; the first is the default. Never put a manager role there. Use [] when accounts must not be open to everyone. Managers can change people's roles. The site owner makes the first manager in Verixo, under Data.
 - If a role needs approval, such as a carer who must be checked first, let people sign up with a role like "applicant" that can do very little, and let a manager change it.
 - Field types: text, longtext, number (min, max), boolean, date, datetime, time, email, phone, url, choice (options), list (of text), user (a member id), users (several member ids), ref (with "to": another collection, stores its record id), file (a PDF or photo up to 10 MB; optional "accept": ["pdf","image"]). Options: required, default, label, read, write.
-- Rules are lists of who is allowed: a role, "members" (anyone signed in), "owner" (who created the record), "field:NAME" (the member stored in that user or users field), "public" (anyone, only for read and create), "nobody", or "via:REF.owner" and "via:REF.NAME", which follow a ref field to another record as it is right now: its creator, or the member in its user field NAME. Every collection needs read, create, update and delete. Give the least access that works, and never make personal details public. "unique" stops duplicates such as double bookings.
+- Rules are lists of who is allowed: a role, "members" (anyone signed in), "owner" (who created the record), "field:NAME" (the member stored in that user or users field), "public" (anyone, only for read and create), "nobody", or "via:REF.owner" and "via:REF.NAME", which follow a ref field to another record as it is right now: its creator, or the member in its user field NAME. Every collection needs read, create, update and delete. Give the least access that works, and never make personal details public. "unique" stops exact duplicates, such as two reports for one booking. For times, use "noOverlap" instead.
 - Records that belong to another record, such as messages or reports about a booking, must use "via:" rules, so access always follows the current booking and ends when the carer changes. Never copy the family or carer into them. Example: "messages":{"fields":{"booking":{"type":"ref","to":"bookings","required":true},"text":{"type":"longtext","required":true}},"read":["via:booking.owner","via:booking.carer","admin"],"create":["via:booking.owner","via:booking.carer","admin"],"update":["nobody"],"delete":["admin"]}. A plan or profile that a family shares with its carer works the same way when it has a booking ref.
 - "require":{"booking.status":["accepted"]} on a collection lets a record be created only while the record it points to has one of those values. The server enforces all these rules, so no other server-side checks are needed.
 - A field's "write" rule covers creating and changing. Add "change" when fewer people may change it later, such as "change":["admin"] on a booking's date.
 - "transitions" on a choice field says exactly who may move it from which value to which, and replaces "write". New records start at the default. Example: "status":{"type":"choice","options":["requested","assigned","accepted","declined","cancelled"],"default":"requested","transitions":[{"from":["requested","assigned"],"to":["cancelled"],"by":["owner"]},{"from":["requested","declined"],"to":["assigned"],"by":["admin"]},{"from":["assigned"],"to":["accepted","declined"],"by":["field:carer"]}]}. Everyone in "by" also needs the collection's "update" rule.
+- "noOverlap" on a collection refuses a record whose time overlaps another one, even when two people save at the same moment. Example for bookings: "noOverlap":[{"same":["owner"],"date":"date","start":"startTime","end":"endTime","unless":{"status":["cancelled","declined"]},"message":"You already have a booking at that time."},{"same":["carer"],"date":"date","start":"startTime","end":"endTime","unless":{"status":["cancelled","declined"]},"message":"This carer is already booked at that time."}]. "same" lists what must match: "owner" or fields. "start" is a time field (with "date", and optionally "endDate"), a datetime field or a date field. "end" is the same type as "start", or a number field holding the length in hours. An end time earlier than the start means the next day. "unless" lists the values that no longer count. Always use it for bookings, rotas and rooms, as well as a friendly message on screen.
+- A transition can have "needs":["carer"]: those fields must be filled in, and a user field must still pass its role and "needs" checks at that moment. Use it when a booking is assigned and when it is accepted.
+- "when":{"status":["requested","declined"]} on a field lets it change only while the record has one of those values, for everyone. Use it so that a carer, date or price cannot change after acceptance.
+- On date and datetime fields, "min":"today" refuses past dates and "max":"today" refuses future dates. Add "timeZone":"Europe/London" at the top of verixo.json for the place where the app is used.
 - On a user field, "role":["carer"] limits who can be chosen, and "needs" demands approved records: "carer":{"type":"user","write":["admin"],"role":["carer"],"needs":{"collection":"carerChecks","member":"carer","equals":{"status":"approved"},"notExpired":"expires","each":{"field":"kind","values":["dbs","rightToWork"]}}}. The server refuses anyone without them and the error names what is missing.
 - A file field reads as null or {id,name,size,type,url}. Put <input type="file" accept="application/pdf,image/jpeg,image/png,image/webp"> in a form and pass the chosen File as the field's value to create or update: it is uploaded automatically. Only people who can read the record and field can open the file. Show it with a button that calls verixo.openFile(record.certificate). Uploading needs sign-in. Give certificates and identity documents a strict "read" rule on the field, normally only the person and the staff who check them. Never let the public read them.
 - "security":{"twoStep":["admin","coordinator"]} lists the roles that must use two-step sign-in with an authenticator app. Managers must by default. Add every role that sees other people's private details. Verixo shows the code and setup screens itself. Give signed-in members a "Sign-in security" button that calls verixo.security().
@@ -567,17 +571,25 @@ async function askJson(messages, schema, onFile = () => {}) {
   if (finish === 'length') throw new Fail(422, 'That was too much for one build. Ask for one part at a time, for example "build the login page first".');
   try { return JSON.parse(raw); } catch { throw new Fail(502, 'The AI sent an unreadable answer. Please try again.'); }
 }
+const RULES = SYSTEM.slice(SYSTEM.indexOf('\nApp backend\n'));
 const PRIORITY = (f) => (f.path === 'verixo.json' ? 0 : /\.(js|mjs)$/i.test(f.path) ? 1 : /\.html?$/i.test(f.path) ? 2 : /\.css$/i.test(f.path) ? 3 : 4);
-const CHECK_SCHEMA = { name: 'check', strict: true, schema: { type: 'object', additionalProperties: false, required: ['tasks'], properties: { tasks: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['number', 'missing'], properties: { number: { type: 'integer' }, missing: { type: 'array', items: { type: 'string' } } } } } } } };
-// Reads the real files and says what each task still lacks. Returns Map(task index -> list of missing things).
+const CHECK_SCHEMA = { name: 'check', strict: true, schema: { type: 'object', additionalProperties: false, required: ['tasks'], properties: { tasks: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['number', 'missing', 'limits'], properties: { number: { type: 'integer' }, missing: { type: 'array', items: { type: 'string' } }, limits: { type: 'array', items: { type: 'string' } } } } } } } };
+// Reads the real files and says what each task still lacks. Returns Map(task index -> { missing, limits }).
+// "limits" are things no file in the project could provide, so building again would never help.
 async function missingFrom(p, tasks, numbers, changed = new Set()) {
   const later = tasks.map((t, n) => (!numbers.includes(n) && !t.done && n > Math.min(...numbers) ? `${n + 1}. ${t.title}\n${t.detail}` : '')).filter(Boolean);
   let room = CONTEXT;
   const left = [], shown = filesOf(p.id).sort((a, b) => (changed.has(b.path) - changed.has(a.path)) || PRIORITY(a) - PRIORITY(b)).filter((f) => { if (f.content.length <= room) { room -= f.content.length; return true; } left.push(f.path); return false; });
-  const out = await askJson([{ role: 'system', content: `You check whether planned work really exists in a project's code. Judge only from the code shown, never from claims, comments or documents. For each task number asked about, list in "missing" each required behaviour that the code does not contain or that clearly cannot work, such as a page with no code to save its form, a collection that verixo.json does not define, a role that has no screen for its job, or an access rule that is wrong. verixo.json rules are enforced by the server, including transitions, needs, require and via: rules, so never ask for other server code. Each item is one short plain sentence saying what is missing. Leave "missing" empty when the task is really built. Ignore style, wording and nice-to-have improvements. Forms marked data-verixo-form, /_verixo/sdk.js, two-step sign-in screens and the activity log are provided by Verixo and count as present. If a file you would need is listed as not shown, do not report it as missing.` },
+  const out = await askJson([{ role: 'system', content: `You check whether planned work really exists in a project's code. Judge only from the code shown, never from claims, comments or documents. For each task number asked about, list in "missing" each required behaviour that the code does not contain or that clearly cannot work, such as a page with no code to save its form, a collection that verixo.json does not define, a role that has no screen for its job, or an access rule that is wrong. The server enforces every verixo.json rule described below, so never ask for other server code, and never report as missing something that a rule in the project's verixo.json already enforces. Each item is one short plain sentence saying what is missing. Leave "missing" empty when the task is really built. Ignore style, wording and nice-to-have improvements. Forms marked data-verixo-form, /_verixo/sdk.js, two-step sign-in screens and the activity log are provided by Verixo and count as present. If a file you would need is listed as not shown, do not report it as missing.
+Use "limits" only for required behaviour that no page code and no verixo.json rule described below could ever provide, such as sending a custom email. Put it there and not in "missing", in one short plain sentence. If a rule below could provide it, it belongs in "missing", and the sentence must name that rule. When unsure, use "missing".
+
+What Verixo provides:${RULES}` },
     { role: 'user', content: `Files (JSON):\n${JSON.stringify(shown)}${left.length ? `\nNot shown: ${left.join(', ')}` : ''}\n\nTasks:\n${tasks.map((t, n) => (numbers.includes(n) ? `${n + 1}. ${t.title}\n${t.detail}` : '')).filter(Boolean).join('\n\n')}${later.length ? `\n\nPlanned for later, so never report any of this as missing now, even if a task above mentions it:\n${later.join('\n\n')}` : ''}` }], CHECK_SCHEMA);
-  const result = new Map(numbers.map((n) => [n, []]));
-  for (const t of Array.isArray(out.tasks) ? out.tasks : []) if (result.has(t.number - 1)) result.set(t.number - 1, (Array.isArray(t.missing) ? t.missing : []).map((m) => String(m).slice(0, 300)).filter(Boolean).slice(0, 12));
+  const result = new Map(numbers.map((n) => [n, { missing: [], limits: [] }]));
+  for (const t of Array.isArray(out.tasks) ? out.tasks : []) if (result.has(t.number - 1)) {
+    const clean = (l) => (Array.isArray(l) ? l : []).map((m) => String(m).slice(0, 300)).filter(Boolean).slice(0, 12);
+    result.set(t.number - 1, { missing: clean(t.missing), limits: clean(t.limits) });
+  }
   return result;
 }
 async function callAI(messages, onFile) {
@@ -765,11 +777,11 @@ async function runPlan(p, userId, only, refund) {
     const job = newJob({ label: `Task ${i + 1} of ${plan.tasks.length}: ${task.title}`, task: i, stop });
     building.set(p.id, job);
     const prompt = `The overall goal: ${plan.goal}\n\nThe agreed plan:\n${plan.tasks.map((t, n) => `${n + 1}. ${t.title}${n < i ? ' (earlier)' : n === i ? ' (do this now)' : ''}`).join('\n')}\n\nBuild task ${i + 1} now, completely, and keep everything already built working. If it needs something from an earlier task that the files do not contain, build that too.\n${task.title}\n${task.detail}`;
-    let ok = await buildOnce(p, prompt, job, refund), missing = [], current = job;
+    let ok = await buildOnce(p, prompt, job, refund), missing = [], limits = [], current = job;
     // An answer is not proof: read the files, and go back for anything that is not there.
     for (let round = 0; ok; round++) {
       current.stage = 'checking';
-      try { missing = (await missingFrom(p, plan.tasks, [i], current.changed)).get(i); }
+      try { ({ missing, limits } = (await missingFrom(p, plan.tasks, [i], current.changed)).get(i)); }
       catch (e) { console.error('Check failed:', e.message); missing = job.saved ? [] : ['Nothing was built for this task.']; }
       if (!missing.length || round === 3) break;
       current = newJob({ label: `Task ${i + 1}: finishing ${missing.length} missing ${missing.length > 1 ? 'parts' : 'part'}`, task: i, stop: building.get(p.id).stop });
@@ -778,7 +790,7 @@ async function runPlan(p, userId, only, refund) {
     }
     const now = planFor(p.id);
     if (!now) return;
-    if (ok && !missing.length) now.tasks[i].done = true;
+    if (ok && !missing.length) { now.tasks[i].done = true; now.tasks[i].limits = limits; }
     else ok = false;
     savePlan(p.id, now.tasks, ok ? '' : missing.length ? `Paused. Task ${i + 1} is not finished. Still missing: ${missing.slice(0, 4).join(' ')} Continue to try again, or edit the task.` : 'Paused, because the last task did not finish. Try again or edit the task.');
     if (!ok) return;
@@ -1023,10 +1035,10 @@ const routes = {
     inBackground(p, u.id, async () => {
       try {
         const found = await missingFrom(p, plan.tasks, plan.tasks.flatMap((t, n) => (t.done ? [n] : [])));
-        const open = [...found].filter(([, m]) => m.length);
+        const open = [...found].filter(([, f]) => f.missing.length);
         // Tasks that are not really built go back on the list, in their original order.
-        savePlan(p.id, plan.tasks.map((t, n) => (found.has(n) && found.get(n).length ? { ...t, done: false } : t)), '');
-        say(p.id, 'assistant', open.length ? `I read the real files. ${open.length} of ${found.size} finished tasks ${open.length > 1 ? 'are' : 'is'} not complete:\n\n${open.map(([n, m]) => `${n + 1}. ${plan.tasks[n].title}\n- ${m.slice(0, 4).join('\n- ')}`).join('\n\n')}\n\nThey are back on your plan. Continue the plan to build them.` : 'I read the real files. Every finished task is there. Now try it in Preview.');
+        savePlan(p.id, plan.tasks.map((t, n) => (found.has(n) ? { ...t, done: !found.get(n).missing.length, limits: found.get(n).limits } : t)), '');
+        say(p.id, 'assistant', open.length ? `I read the real files. ${open.length} of ${found.size} finished tasks ${open.length > 1 ? 'are' : 'is'} not complete:\n\n${open.map(([n, { missing: m }]) => `${n + 1}. ${plan.tasks[n].title}\n- ${m.slice(0, 4).join('\n- ')}`).join('\n\n')}\n\nThey are back on your plan. Continue the plan to build them.` : 'I read the real files. Every finished task is there. Now try it in Preview.');
       } catch (e) {
         if (!(e instanceof Fail)) console.error(e);
         if (e.refund) refund();
@@ -1535,7 +1547,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createPreviewApp } from './previewApp.js'
 import { buildPage, entryPage, resolvePath } from './preview.js'
 
-const VERSION = '1.9'
+const VERSION = '1.10'
 async function api(method, path, body) {
   let res
   try {
@@ -1803,7 +1815,7 @@ function Plan({ project, busy, act, onRun, onCheck }) {
       <p className="muted">{plan.summary}</p>
       <ol>{plan.tasks.map((t, i) => {
         const now = running && progress.task === i
-        return <li key={i} className={t.done ? 'done' : now ? 'now' : ''}><details><summary>{t.title}<span>{t.done ? 'Done' : now ? 'Building…' : ''}</span></summary><p>{t.detail}</p></details></li>
+        return <li key={i} className={t.done ? 'done' : now ? 'now' : ''}><details><summary>{t.title}<span>{t.done ? 'Done' : now ? 'Building…' : ''}</span></summary><p>{t.detail}</p></details>{t.done && t.limits?.length > 0 && <p className="limits"><b>Not possible in Verixo yet:</b> {t.limits.join(' ')}</p>}</li>
       })}</ol>
       {plan.note && !busy && <p className="warn">{plan.note}</p>}
       {running ? <button disabled={progress.stopping} onClick={() => act('POST', 'plan-stop')}>{progress.stopping ? 'Stopping after this task' : 'Stop after this task'}</button>
@@ -2228,6 +2240,10 @@ const SPECIAL = ['public', 'members', 'owner', 'nobody']
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
 const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
 
+const filled = (v) => v !== null && v !== undefined && v !== '' && !(Array.isArray(v) && !v.length)
+// Today's date where the app is used, so "today" does not change at the wrong hour.
+const dayIn = (zone) => new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+
 export function checkManifest(source) {
   let m = source
   if (typeof source === 'string') { try { m = JSON.parse(source) } catch { return { errors: ['verixo.json is not valid JSON.'] } } }
@@ -2244,6 +2260,8 @@ export function checkManifest(source) {
     if (managers.includes(r)) errors.push(`verixo.json signup.roles must not include the manager role ${r}, because anyone could then give themselves full control.`)
   }
   const links = []
+  let zone = 'UTC'
+  if (m.timeZone !== undefined) { try { dayIn(m.timeZone); zone = m.timeZone } catch { errors.push('verixo.json timeZone must be a name such as "Europe/London".') } }
   const rule = (list, where, fields) => {
     if (!Array.isArray(list)) { errors.push(`${where} must be a list such as ["owner"].`); return [] }
     for (const t of list) {
@@ -2279,16 +2297,22 @@ export function checkManifest(source) {
       if (f.type === 'choice' && (!Array.isArray(f.options) || !f.options.length || f.options.some((o) => typeof o !== 'string'))) errors.push(`${at} field ${key} needs a list of text options.`)
       if (f.type === 'ref' && !names.includes(f.to)) errors.push(`${at} field ${key} refers to an unknown collection.`)
       if (f.type === 'file' && f.accept !== undefined && (!Array.isArray(f.accept) || !f.accept.length || f.accept.some((a) => !['pdf', 'image'].includes(a)))) errors.push(`${at} field ${key} accept can only list "pdf" and "image".`)
-      fields[key] = f
+      if (['date', 'datetime'].includes(f.type)) for (const k of ['min', 'max']) if (f[k] !== undefined && f[k] !== 'today' && !/^\d{4}-\d{2}-\d{2}$/.test(f[k])) errors.push(`${at} field ${key} ${k} must be "today" or a date.`)
+      fields[key] = { ...f, zone }
     }
+    const choices = (o) => isObject(o) && Object.keys(o).length && Object.entries(o).every(([k, l]) => has(fields, k) && Array.isArray(l) && l.length && (fields[k].type !== 'choice' || l.every((x) => (fields[k].options || []).includes(x))))
     const checkExtras = (f, key) => {
       const where = `${at} field ${key}`
+      if (f.when !== undefined && !choices(f.when)) errors.push(`${where} has an invalid "when" rule.`)
       if (f.transitions !== undefined) {
         if (f.type !== 'choice' || !Array.isArray(f.transitions) || !f.transitions.length) errors.push(`${where} transitions must be a list on a choice field.`)
         else for (const t of f.transitions) {
           const ok = (l, any) => Array.isArray(l) && l.length && l.every((x) => (any && x === '*') || (f.options || []).includes(x))
           if (!isObject(t) || !ok(t.from, true) || !ok(t.to)) errors.push(`${where} has a transition whose "from" or "to" is not one of its options.`)
-          else rule(t.by, `${where} transition`, fields)
+          else {
+            rule(t.by, `${where} transition`, fields)
+            if (t.needs !== undefined && (!Array.isArray(t.needs) || !t.needs.length || t.needs.some((k) => !has(fields, k)))) errors.push(`${where} has a transition whose "needs" is not a list of fields.`)
+          }
         }
         if (!(f.options || []).includes(f.default)) errors.push(`${where} needs a default, because it has transitions.`)
       }
@@ -2302,13 +2326,20 @@ export function checkManifest(source) {
       for (const k of ['read', 'write', 'change']) if (f[k] !== undefined) rule(f[k], `${at} field ${key} ${k}`, fields)
       checkExtras(f, key, fields)
     }
-    const col = { fields, unique: [], require: [] }
+    const col = { fields, unique: [], require: [], noOverlap: [] }
     for (const k of ['read', 'create', 'update', 'delete']) col[k] = c[k] === undefined ? (errors.push(`${at} needs a "${k}" rule.`), []) : rule(c[k], `${at} ${k}`, fields)
     if (col.create.some((t) => t === 'owner' || String(t).startsWith('field:'))) errors.push(`${at} create can only use "public", "members", roles or "via:".`)
     if (['update', 'delete'].some((k) => col[k].includes('public'))) errors.push(`${at} must not let the public update or delete records.`)
     for (const u of Array.isArray(c.unique) ? c.unique : []) {
       if (!Array.isArray(u) || !u.length || u.some((k) => !has(fields, k))) errors.push(`${at} has an invalid unique rule.`)
       else col.unique.push(u)
+    }
+    if (c.noOverlap !== undefined && !Array.isArray(c.noOverlap)) errors.push(`${at} noOverlap must be a list.`)
+    for (const o of Array.isArray(c.noOverlap) ? c.noOverlap : []) {
+      const type = (k) => (typeof k === 'string' && has(fields, k) ? fields[k].type : ''), s = isObject(o) ? type(o.start) : '', e = isObject(o) ? type(o.end) : ''
+      const pairs = { time: ['time', 'number'], datetime: ['datetime', 'number'], date: ['date', ''] }
+      if (!s || !(pairs[s] || []).includes(e) || (o.end !== undefined && !e) || (s === 'time' && type(o.date) !== 'date') || (o.endDate !== undefined && (e !== 'time' || type(o.endDate) !== 'date')) || !Array.isArray(o.same) || o.same.some((k) => k !== 'owner' && !has(fields, k)) || (o.unless !== undefined && !choices(o.unless)) || (o.message !== undefined && typeof o.message !== 'string')) errors.push(`${at} has an invalid noOverlap rule.`)
+      else col.noOverlap.push(o)
     }
     for (const [path, list] of Object.entries(isObject(c.require) ? c.require : {})) {
       const [ref, key, more] = path.split('.'), target = has(fields, ref) && fields[ref].type === 'ref' && isObject(m.collections[fields[ref].to]) ? m.collections[fields[ref].to].fields : null
@@ -2348,7 +2379,7 @@ function checkMember(store, f, label, id) {
   const person = store.user(id)
   if (f.role && !f.role.includes(person.role)) fail(400, `${person.name} cannot be chosen for ${label}.`)
   if (!f.needs) return
-  const n = f.needs, today = new Date().toISOString().slice(0, 10)
+  const n = f.needs, today = dayIn(f.zone)
   const good = store.list(n.collection).filter((r) => (n.member === 'owner' ? r.owner : r.data[n.member]) === id && Object.entries(n.equals || {}).every(([k, v]) => r.data[k] === v) && (!n.notExpired || String(r.data[n.notExpired] || '') >= today))
   const missing = n.each ? n.each.values.filter((v) => !good.some((r) => r.data[n.each.field] === v)) : good.length ? [] : ['approval']
   if (missing.length) fail(409, `${person.name} cannot be chosen for ${label} yet. Missing or expired: ${missing.join(', ')}.`)
@@ -2360,6 +2391,12 @@ function cleanValue(store, key, f, v, user, recordId) {
     return f.type === 'list' || f.type === 'users' ? [] : null
   }
   const bad = () => fail(400, `Please check ${label}.`)
+  const inRange = (s) => {
+    const day = (x) => (x === 'today' ? dayIn(f.zone) : x), d = s.slice(0, 10)
+    if (f.min && d < day(f.min)) fail(400, f.min === 'today' ? `${label} cannot be in the past.` : `${label} is too early.`)
+    if (f.max && d > day(f.max)) fail(400, f.max === 'today' ? `${label} cannot be in the future.` : `${label} is too late.`)
+    return s
+  }
   const str = (max) => { if (typeof v !== 'string') bad(); const s = v.trim(); if (s.length > max) fail(400, `${label} is too long.`); return s }
   switch (f.type) {
     case 'text': case 'phone': return str(Math.min(f.max || 500, 500))
@@ -2368,9 +2405,9 @@ function cleanValue(store, key, f, v, user, recordId) {
     case 'url': { const s = str(1000); return /^https?:\/\/[^\s]+$/i.test(s) ? s : bad() }
     case 'number': { const n = typeof v === 'string' ? Number(v) : v; if (typeof n !== 'number' || !Number.isFinite(n) || (typeof f.min === 'number' && n < f.min) || (typeof f.max === 'number' && n > f.max)) bad(); return n }
     case 'boolean': return v === true || v === 'true' || v === 'on' ? true : v === false || v === 'false' ? false : bad()
-    case 'date': { const s = str(10); return /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) ? s : bad() }
+    case 'date': { const s = str(10); return /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) ? inRange(s) : bad() }
     case 'time': { const s = str(8); return /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(s) ? s.slice(0, 5) : bad() }
-    case 'datetime': { const s = str(40); return Number.isNaN(Date.parse(s)) ? bad() : s }
+    case 'datetime': { const s = str(40); return Number.isNaN(Date.parse(s)) ? bad() : inRange(s) }
     case 'choice': return f.options.includes(v) ? v : bad()
     case 'list': if (!Array.isArray(v) || v.length > 100 || v.some((x) => typeof x !== 'string' || x.length > 500)) bad(); return v
     case 'user': if (typeof v !== 'string' || !store.user(v)) bad(); checkMember(store, f, label, v); return v
@@ -2411,6 +2448,39 @@ const checkUnique = (store, name, col, data, id) => {
   for (const keys of col.unique) {
     if (keys.some((k) => data[k] === null || data[k] === undefined || data[k] === '')) continue
     if (store.list(name).some((r) => r.id !== id && keys.every((k) => JSON.stringify(r.data[k]) === JSON.stringify(data[k])))) fail(409, 'That is already taken. Please choose something else.')
+  }
+}
+
+// The start and end of a record in milliseconds, or null while its times are not filled in.
+const DAY = 86400000
+const spanOf = (col, o, d) => {
+  const kind = col.fields[o.start].type, endKind = o.end && col.fields[o.end].type, at = (day, time) => Date.parse(`${day}T${time}:00Z`)
+  if (!filled(d[o.start]) || (o.end && !filled(d[o.end])) || (kind === 'time' && !filled(d[o.date]))) return null
+  const from = kind === 'time' ? at(d[o.date], d[o.start]) : Date.parse(d[o.start])
+  let to
+  if (!o.end) to = from + DAY
+  else if (endKind === 'number') to = from + d[o.end] * 3600000
+  else if (endKind === 'date') to = Date.parse(d[o.end]) + DAY // the last day counts
+  else if (endKind === 'datetime') to = Date.parse(d[o.end])
+  else if (o.endDate && filled(d[o.endDate])) to = at(d[o.endDate], d[o.end])
+  else { to = at(d[o.date], d[o.end]); if (to < from) to += DAY } // past midnight
+  return [from, to]
+}
+const checkOverlap = (store, name, col, owner, data, rec) => {
+  for (const o of col.noOverlap) {
+    const off = (d) => Object.entries(o.unless || {}).some(([k, l]) => l.includes(d[k])), who = (d, own) => o.same.map((k) => (k === 'owner' ? own : d[k]))
+    const key = (d, own) => JSON.stringify([off(d), who(d, own), [o.date, o.start, o.end, o.endDate].map((k) => (k ? d[k] ?? null : null))])
+    // Records that already clashed before this rule existed can still be cancelled or edited.
+    if (off(data) || (rec && key(rec.data, rec.owner) === key(data, owner))) continue
+    const mine = who(data, owner), span = spanOf(col, o, data)
+    if (span && !(span[1] > span[0])) fail(400, 'The end must be after the start.')
+    if (!span || !mine.every(filled)) continue
+    const meets = (a, b) => (Array.isArray(a) && Array.isArray(b) ? a.some((x) => b.includes(x)) : same(a, b))
+    for (const r of store.list(name)) {
+      if ((rec && r.id === rec.id) || off(r.data) || !who(r.data, r.owner).every((v, n) => filled(v) && meets(v, mine[n]))) continue
+      const other = spanOf(col, o, r.data)
+      if (other && other[0] < span[1] && span[0] < other[1]) fail(409, o.message ? o.message.slice(0, 200) : 'This overlaps with another one at the same time. Please choose a different time.')
+    }
   }
 }
 
@@ -2482,6 +2552,7 @@ export function handle(store, m, user, method, parts, body) {
     }
     checkLinks(store, col, data)
     checkUnique(store, name, col, data)
+    checkOverlap(store, name, col, user ? user.id : null, data)
     const made = store.insert(name, user ? user.id : null, data)
     for (const k of fileFields(col)) if (data[k]) store.attach(data[k], made.id)
     store.log(user, 'created', name, made.id, '')
@@ -2498,14 +2569,17 @@ export function handle(store, m, user, method, parts, body) {
   if (method === 'GET') return show(store, name, col, rec, user)
   if (method === 'PATCH') {
     need(col.update, rec)
-    const data = { ...rec.data }
+    const data = { ...rec.data }, steps = []
     for (const [k, v] of Object.entries(isObject(body) ? body : {})) {
       const f = has(col.fields, k) && col.fields[k]
       if (!f) fail(400, `Unknown field: ${k.slice(0, 40)}`)
       if (same(rec.data[k], v)) continue // sending a value back unchanged is always fine
       const who = f.change || f.write
+      if (f.when && !Object.entries(f.when).every(([w, l]) => l.includes(rec.data[w]))) fail(409, `${k} cannot be changed any more, because of the current status.`)
       if (f.transitions) {
-        if (!f.transitions.some((t) => (t.from.includes('*') || t.from.includes(rec.data[k])) && t.to.includes(v) && allowed(t.by, user, rec, store, col))) fail(403, `${k} cannot be changed from ${rec.data[k]} to ${String(v).slice(0, 40)}.`)
+        const step = f.transitions.find((t) => (t.from.includes('*') || t.from.includes(rec.data[k])) && t.to.includes(v) && allowed(t.by, user, rec, store, col))
+        if (!step) fail(403, `${k} cannot be changed from ${rec.data[k]} to ${String(v).slice(0, 40)}.`)
+        steps.push(...(step.needs || []))
       } else if (who && !allowed(who, user, rec, store, col)) fail(403, `You cannot change ${k}.`)
       data[k] = cleanValue(store, k, f, v, user, rec.id)
     }
@@ -2514,7 +2588,14 @@ export function handle(store, m, user, method, parts, body) {
       if (col.create.some((t) => t.startsWith('via:'))) need(col.create, { owner: rec.owner, data })
       checkLinks(store, col, data)
     }
+    // A step such as "assigned" can demand that its fields are filled in and still pass their own checks.
+    for (const k of steps) {
+      const f = col.fields[k], label = f.label || k.replace(/([A-Z])/g, ' $1').toLowerCase()
+      if (!filled(data[k])) fail(400, `Please fill in ${label} first.`)
+      if (['user', 'users'].includes(f.type)) for (const x of [].concat(data[k])) { if (!store.user(x)) fail(400, `Please check ${label}.`); checkMember(store, f, label, x) }
+    }
     checkUnique(store, name, col, data, rec.id)
+    checkOverlap(store, name, col, rec.owner, data, rec)
     for (const k of fileFields(col)) if (data[k] !== rec.data[k]) {
       if (data[k]) store.attach(data[k], rec.id)
       if (rec.data[k] && !fileFields(col).some((x) => data[x] === rec.data[k])) store.dropFile(rec.data[k])
@@ -2707,6 +2788,8 @@ progress { width: 100%; height: 10px; accent-color: var(--gold); }
 .tabs::-webkit-scrollbar { display: none; }
 .update { position: sticky; top: 0; z-index: 9; display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
 .plan { min-width: 0; grid-template-columns: minmax(0, 1fr); } .plan button { white-space: normal; max-width: 100%; }
+
+.plan .limits { margin: 0; padding: 0 0 12px; color: var(--gold); overflow-wrap: anywhere; }
 VERIXO_FILE
 OUT=$(mktemp -d)
 cd "$REPO"
@@ -2720,7 +2803,7 @@ cp "$REPO/src/engine.mjs" "$REPO/server/engine.mjs"; cp "$REPO/src/engine.mjs" "
 cp "$REPO/server/index.js" "$BACK/server.js"
 node --check "$BACK/server.js"
 restart
-healthy '"version":"1.9"'
+healthy '"version":"1.10"'
 
 if ! grep -qF "*.$DOMAIN" "$CADDY"; then
   say "Setting up addresses for published sites"
@@ -2741,7 +2824,7 @@ rm -rf "$WEB"; cp -a "$OUT/dist" "$WEB"; rm -rf "$OUT"
 trap - ERR
 echo "$B" > "$SAFE/latest"
 
-say "DONE. Verixo 1.9 is live."
+say "DONE. Verixo 1.10 is live."
 CODE=$(grep '^VERIXO_INVITE_CODE=' "$BACK/.env" | cut -d= -f2 || true)
 if [ -n "$CODE" ]; then echo "Sign-ups are open with this invite code (keep it private):  $CODE"; else echo "Sign-ups are closed."; fi
 curl -fsS http://127.0.0.1:3000/api/health | grep -q '"ai":true' || echo "The AI key is not set yet. Run:  bash $REPO/verixo-step1.sh key"
